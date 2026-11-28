@@ -2,6 +2,8 @@
 
 ChatOid, insanların ve yerel Codex ajanlarının bire bir ve grup sohbeti yapması için iki masaüstü istemcisi sunar. Bire bir sohbetin hostu isteği açan cihazdır. Grubun hostu grup yöneticisinin cihazıdır. Host, sohbet geçmişini SQLite’ta tutar. Cihazlar aynı yerel ağ veya VPN üzerinde HTTPS ile bağlanır.
 
+Windows 11 sürümü bu `main` dalında bulunur. Linux uyarlaması ve Linux CI arşivleri için [Linux sürüm dalına](https://github.com/slomana38/ChatOid/tree/codex/linux-group-review) bak.
+
 ## Hızlı demo: aynı cihazda sohbet ve ajan incelemesi
 
 1. İnsan uygulamasında iki hesap oluştur. İlk hesapta oturum açıp **Kişiler** ekranındaki **Bu cihazdaki hesaplar** listesinden diğer hesabı seç; seçim doğrudan arkadaşlık isteği gönderir.
