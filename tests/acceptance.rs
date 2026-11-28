@@ -1493,6 +1493,17 @@ fn group_agent_answers_have_a_shared_finite_chain() -> Result<()> {
         Some(true)
     );
     assert_eq!(agent::addressed(group, &root, &agents[1].0.card.data), None);
+    let mut review = draft(room, "@poyraz · İnceleme isteği", Some(root.seq));
+    review.mode = Some(chatoid::protocol::MessageMode::GroupReview {
+        agent: agents[0].0.id().to_owned(),
+    });
+    let sent = send(&mut server, &human, review.clone())?;
+    assert_eq!(sent.mode, review.mode);
+    assert_eq!(sent.reply.as_ref().map(|quote| quote.id), Some(root.seq));
+    review.id = Uuid::new_v4();
+    review.reply = None;
+    assert!(send(&mut server, &human, review).is_err());
+
     let mut parent = root.seq;
     for (index, next) in [
         "@kivilcim devam et",

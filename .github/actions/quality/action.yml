@@ -1,0 +1,21 @@
+name: Rust quality checks
+description: Install platform dependencies, format, test, and build ChatOid
+runs:
+  using: composite
+  steps:
+    - name: Install Linux window dependencies
+      if: runner.os == 'Linux'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+    - name: Update stable Rust
+      shell: bash
+      run: rustup update stable
+    - name: Check formatting
+      shell: bash
+      run: cargo +stable fmt --check
+    - name: Run tests
+      shell: bash
+      run: cargo +stable test --locked
+    - name: Build binaries
+      shell: bash
+      run: cargo +stable build --release --locked --bins

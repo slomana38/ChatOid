@@ -26,6 +26,7 @@ use crate::{
 #[cfg(any(windows, target_os = "linux"))]
 const DESKTOP_SCREENSHOT_NAME: &str = "Ekran görüntüsü.jpg";
 const TASK_QUESTION: &str = "Codex görev sorusu\n";
+const MAX_AUTOMATION_RECORDS: usize = 128;
 
 pub mod automation;
 
@@ -157,6 +158,9 @@ pub struct Local {
     pub bind: Option<SocketAddr>,
     pub settings: Settings,
     pub jobs: Vec<WorkspaceJob>,
+    pub group_reviews: BTreeMap<String, String>,
+    #[serde(skip)]
+    pub running_group_review: Option<String>,
     workspace_threads: BTreeMap<Uuid, WorkspaceContinuation>,
     #[serde(skip)]
     pub workspace_progress: Option<agent::app_server::TaskProgress>,
@@ -195,6 +199,31 @@ pub struct Local {
 }
 
 impl Local {
+    pub fn group_review_finished(&self, selection: &Selection, seq: i64) -> bool {
+        self.completed
+            .contains_key(&format!("message/{}/{}", selection.host, seq))
+    }
+
+    pub fn group_review(
+        &self,
+        selection: &Selection,
+        seq: i64,
+        agent_id: &str,
+    ) -> Option<(&Room, &Message)> {
+        let link = self.hosts.get(&selection.host)?;
+        let room = link
+            .rooms
+            .iter()
+            .find(|room| room.id == selection.room && room.group && room.active && !room.closed)?;
+        let request = link.messages.get(&seq)?;
+        (request.room == room.id && seq > link.cleared_through(room.id)
+            && request.reply.is_some() && !request.withdrawn && request.author.data.role == Role::Human
+            && matches!(&request.mode, Some(MessageMode::GroupReview { agent }) if agent == agent_id)
+            && room.members.iter().any(|card| card.data.key == request.author.data.key)
+            && self.settings.permits.iter().any(|permit| permit.host == selection.host && permit.room == room.id && permit.actor == request.author.data.key))
+            .then_some((room, request))
+    }
+
     pub fn friend(&self, me: &str, other: &str) -> Option<Friendship> {
         self.hosts
             .values()
@@ -382,6 +411,9 @@ pub enum Command {
     SetDiscovery(bool),
     History(Selection, i64),
     ClearChat(Selection),
+    OfferLocal(Card),
+    DecideGroupReview(Selection, i64, bool),
+    ShareGroupReview(Selection, i64),
     Archive(Selection, bool),
     Read(Selection, i64),
     Leave(Selection),
@@ -439,6 +471,11 @@ enum ModelTask {
         tasks: bool,
     },
     Check,
+    GroupReview {
+        selection: Selection,
+        source: i64,
+        result: Result<Option<String>>,
+    },
     Reply {
         host: String,
         room: Uuid,
@@ -948,6 +985,35 @@ impl Worker {
         for seq in sync.withdrawn_messages {
             redact_link(link, seq);
             self.local.held_messages.remove(&format!("{pin}/{seq}"));
+        }
+        for (room, through) in sync.cleared_chats {
+            self.local.held_messages.retain(|key, message| {
+                !key.starts_with(&format!("{pin}/"))
+                    || message.room != room
+                    || message.seq > through
+            });
+            let cutoff = link.cleared_through.entry(room).or_default();
+            *cutoff = (*cutoff).max(through);
+            link.messages
+                .retain(|_, message| message.room != room || message.seq > *cutoff);
+            let removed = self
+                .local
+                .jobs
+                .iter()
+                .filter(|job| {
+                    job.selection.host == pin && job.selection.room == room && job.source <= through
+                })
+                .map(|job| job.id)
+                .collect::<Vec<_>>();
+            if let Some((id, cancel)) = &self.workspace_cancel
+                && removed.contains(id)
+            {
+                cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            self.local.jobs.retain(|job| !removed.contains(&job.id));
+            self.local
+                .workspace_threads
+                .retain(|id, _| !removed.contains(id));
         }
         link.online = true;
         link.error.clear();
@@ -2254,6 +2320,97 @@ impl Worker {
                 self.local.operator = Some(operator);
                 self.notice = Some("Operatör eşleştirildi.".into());
             }
+            Command::OfferLocal(card) => {
+                if self.running.is_none() {
+                    self.start("127.0.0.1:0".parse()?)?;
+                }
+                self.offer(card, None)?;
+            }
+            Command::DecideGroupReview(selection, seq, approved) => {
+                let (_, request) = self
+                    .local
+                    .group_review(&selection, seq, self.identity.id())
+                    .context("İnceleme isteği artık erişilebilir değil")?;
+                let request = request.clone();
+                let key = format!("message/{}/{}", selection.host, seq);
+                ensure!(
+                    !self.local.completed.contains_key(&key)
+                        && !self.local.group_reviews.contains_key(&key)
+                        && self.local.running_group_review.as_ref() != Some(&key),
+                    "İstek daha önce işlendi"
+                );
+                if approved {
+                    ensure!(
+                        self.model.is_none(),
+                        "Codex meşgul. Biraz sonra yeniden dene."
+                    );
+                    ensure!(
+                        !self.local.settings.workspace.is_empty(),
+                        "Önce inceleme klasörünü seç"
+                    );
+                    let (room, _) = self
+                        .local
+                        .group_review(&selection, seq, self.identity.id())
+                        .context("İnceleme isteği artık erişilebilir değil")?;
+                    let room = room.clone();
+                    let mut settings = self.local.settings.clone();
+                    settings.workspace_jobs = false;
+                    let me = self.identity.card.data.clone();
+                    self.local.running_group_review = Some(key);
+                    self.spawn_model(move || {
+                        let mut incoming = request;
+                        incoming.text = format!("@{} Alıntılanan isteği salt okunur olarak incele ve kısa bir ekip özeti hazırla.", me.handle);
+                        let result = agent::response(&settings, &selection.host, &me, &room, &[], &incoming);
+                        (ModelTask::GroupReview { selection, source: seq, result }, Ok(()))
+                    });
+                    self.notice = Some("İnceleme başlatıldı.".into());
+                } else {
+                    self.local.completed.insert(key.clone(), None);
+                    if let Err(error) = self.queue(
+                        &selection.host,
+                        Draft {
+                            id: Uuid::new_v4(),
+                            room: selection.room,
+                            text: "İnceleme isteği reddedildi.".into(),
+                            reply: Some(seq),
+                            invitation: None,
+                            mode: None,
+                            attachment: None,
+                        },
+                    ) {
+                        self.local.completed.remove(&key);
+                        return Err(error);
+                    }
+                }
+            }
+            Command::ShareGroupReview(selection, seq) => {
+                self.local
+                    .group_review(&selection, seq, self.identity.id())
+                    .context("İnceleme isteği artık erişilebilir değil")?;
+                let key = format!("message/{}/{}", selection.host, seq);
+                let text = self
+                    .local
+                    .group_reviews
+                    .remove(&key)
+                    .context("Paylaşılacak sonuç bulunamadı")?;
+                self.local.completed.insert(key.clone(), None);
+                if let Err(error) = self.queue(
+                    &selection.host,
+                    Draft {
+                        id: Uuid::new_v4(),
+                        room: selection.room,
+                        text: text.clone(),
+                        reply: Some(seq),
+                        invitation: None,
+                        mode: None,
+                        attachment: None,
+                    },
+                ) {
+                    self.local.completed.remove(&key);
+                    self.local.group_reviews.insert(key, text);
+                    return Err(error);
+                }
+            }
             Command::Offer(card) => {
                 self.offer(card, None)?;
             }
@@ -2492,6 +2649,28 @@ impl Worker {
                     .extend(messages.into_iter().map(|m| (m.seq, m)));
             }
             Command::ClearChat(s) => {
+                let link = self.local.hosts.get(&s.host).context("Host bulunamadı")?;
+                let room = link
+                    .rooms
+                    .iter()
+                    .find(|room| room.id == s.room)
+                    .context("Sohbet bulunamadı")?;
+                if self.identity.card.data.role == Role::Human
+                    && !room.group
+                    && room
+                        .members
+                        .iter()
+                        .any(|card| card.data.role == Role::Agent)
+                {
+                    let through = link.last(s.room).map_or(0, |message| message.seq);
+                    let _: Value = self.call(
+                        &s.host,
+                        Action::ClearAgentChat {
+                            room: s.room,
+                            through,
+                        },
+                    )?;
+                }
                 let link = self
                     .local
                     .hosts
@@ -2504,7 +2683,8 @@ impl Worker {
                 if let Some(through) = link.last(s.room).map(|message| message.seq) {
                     link.cleared_through.insert(s.room, through);
                 }
-                self.notice = Some("Sohbet bu hesabın görünümünden temizlendi.".into());
+                self.notice =
+                    Some("Sohbet temizlendi. Ajan sohbetleri karşı tarafta da temizlenir.".into());
             }
             Command::Archive(s, archived) => {
                 let rooms = &mut self
@@ -2618,7 +2798,11 @@ impl Worker {
                 {
                     self.local.task_skills = None;
                 }
-                self.local.settings = settings;
+                let previous = std::mem::replace(&mut self.local.settings, settings);
+                if let Err(error) = self.save() {
+                    self.local.settings = previous;
+                    return Err(error.context("Ajan ayarları kaydedilemedi"));
+                }
                 self.notice = Some("Ajan ayarları kaydedildi.".into());
             }
             command @ (Command::SignInCodex(_) | Command::SignInTaskCodex(_)) => {
@@ -2769,6 +2953,7 @@ impl Worker {
                 };
                 let key = format!("message/{pin}/{}", incoming.seq);
                 if self.local.completed.contains_key(&key)
+                    || matches!(incoming.mode, Some(MessageMode::GroupReview { .. }))
                     || workspace_continue(&incoming.text).is_some()
                     || workspace_steer(&incoming.text).is_some()
                     || WorkspaceControl::parse(&incoming.text).is_some()
@@ -3120,6 +3305,9 @@ impl Worker {
             })) => {
                 if self.local.loops.iter().filter(|task| task.active).count() >= 16 {
                     "En fazla 16 etkin döngü olabilir.".into()
+                } else if !self.reserve_automation_record() {
+                    "En fazla 128 otomasyon kaydı olabilir. Önce etkin görevlerden birini durdur."
+                        .into()
                 } else {
                     let mut task = automation::Loop::new(
                         selection.clone(),
@@ -3180,6 +3368,9 @@ impl Worker {
                         && goal.selection == selection
                 }) {
                     "Etkin bir hedef var. /goal status ile gör; /goal stop ile durdur.".into()
+                } else if !self.reserve_automation_record() {
+                    "En fazla 128 otomasyon kaydı olabilir. Önce etkin görevlerden birini durdur."
+                        .into()
                 } else {
                     let mut goal = automation::Goal::new(
                         selection.clone(),
@@ -3239,6 +3430,24 @@ impl Worker {
         true
     }
 
+    fn reserve_automation_record(&mut self) -> bool {
+        while self.local.loops.len() + self.local.goals.len() >= MAX_AUTOMATION_RECORDS {
+            if let Some(index) = self.local.loops.iter().position(|task| !task.active) {
+                self.local.loops.remove(index);
+            } else if let Some(index) = self
+                .local
+                .goals
+                .iter()
+                .position(|goal| goal.status != automation::GoalState::Active)
+            {
+                self.local.goals.remove(index);
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
     fn cancel_automation(&mut self, automation: &AutomationRef) {
         for job in self
             .local
@@ -3262,11 +3471,13 @@ impl Worker {
         if !self.local.settings.workspace_jobs {
             return false;
         }
-        let available = |selection: &Selection, actor: &str| {
-            self.local
-                .operator
-                .as_ref()
-                .is_some_and(|op| op.data.key == actor)
+        let available = |selection: &Selection, actor: &str, source: i64| {
+            self.source_valid(selection, actor, source)
+                && self
+                    .local
+                    .operator
+                    .as_ref()
+                    .is_some_and(|op| op.data.key == actor)
                 && !self.local.removals.contains(selection)
                 && self.local.hosts.get(&selection.host).is_some_and(|link| {
                     link.online
@@ -3294,13 +3505,13 @@ impl Worker {
             task.active
                 && task.next_run <= now()
                 && idle(task.last_job)
-                && available(&task.selection, &task.actor)
+                && available(&task.selection, &task.actor, task.source)
         });
         let goal_index = self.local.goals.iter().position(|goal| {
             goal.status == GoalState::Active
                 && goal.next_run <= now()
                 && idle(goal.last_job)
-                && available(&goal.selection, &goal.actor)
+                && available(&goal.selection, &goal.actor, goal.source)
         });
         let (selection, actor, source, task, reference) = if let Some(index) = loop_index {
             let task = &mut self.local.loops[index];
@@ -3479,6 +3690,24 @@ impl Worker {
     }
 
     fn advance_workspace_control(&mut self) -> bool {
+        if let Some((id, cancel)) = self.workspace_cancel.as_ref()
+            && self
+                .local
+                .jobs
+                .iter()
+                .find(|job| job.id == *id)
+                .is_some_and(|job| !self.workspace_authorized(job))
+        {
+            if !cancel.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                return true;
+            }
+        }
+        if let Some(index) = self.local.jobs.iter().position(|job| {
+            job.status == WorkspaceJobStatus::Pending && !self.workspace_source_valid(job)
+        }) {
+            self.local.jobs[index].status = WorkspaceJobStatus::Cancelled;
+            return true;
+        }
         let Some((index, seq, control)) =
             self.local.jobs.iter().enumerate().find_map(|(index, job)| {
                 if !self.workspace_authorized(job) || !self.workspace_host_online(job) {
@@ -3803,6 +4032,7 @@ impl Worker {
     fn workspace_authorized(&self, job: &WorkspaceJob) -> bool {
         self.identity.card.data.role == Role::Agent
             && self.local.settings.workspace_jobs
+            && self.workspace_source_valid(job)
             && self
                 .local
                 .operator
@@ -3825,6 +4055,22 @@ impl Worker {
                                 .any(|member| member.data.key == job.actor)
                     })
                 })
+    }
+
+    fn workspace_source_valid(&self, job: &WorkspaceJob) -> bool {
+        self.source_valid(&job.selection, &job.actor, job.source)
+    }
+
+    fn source_valid(&self, selection: &Selection, actor: &str, source: i64) -> bool {
+        self.local
+            .hosts
+            .get(&selection.host)
+            .and_then(|link| link.messages.get(&source))
+            .is_some_and(|message| {
+                message.room == selection.room
+                    && message.author.data.key == actor
+                    && !message.withdrawn
+            })
     }
 
     fn ensure_current_job_access(&self) -> Result<()> {
@@ -4065,6 +4311,8 @@ impl Worker {
             self.local.desktop_target.take(),
         );
         let request_text = operator_request_text(link, &job);
+        #[cfg(windows)]
+        let reveal = !plan_only && review.is_none() && desktop_request(request_text).reveal;
         let requires_desktop_image =
             !plan_only && review.is_none() && requested_desktop_capture(request_text);
         #[cfg(any(windows, target_os = "linux"))]
@@ -4179,6 +4427,9 @@ impl Worker {
                 let delivered = false;
                 ensure!(!requires_desktop_image || !finished || result.screenshot.is_some() || delivered,
                     "İstenen ekran görüntüsü sohbet eki olarak oluşturulmadı; işlem tamamlanmış sayılmadı.");
+                #[cfg(windows)]
+                ensure!(!reveal || tools.revealed_desktop_captured() || delivered,
+                    "Windows masaüstü görünürken bir görüntü yakalandığı doğrulanmadı.");
                 #[cfg(any(windows, target_os = "linux"))]
                 ensure!(!image_before_text || delivered,
                     "İlk adım tamamlanamadı: masaüstü görüntüsünün sohbete teslimi doğrulanmadı.");
@@ -4476,6 +4727,26 @@ impl Worker {
                     self.notice = Some("Codex deneme yanıtı alındı.".into());
                 }
             }
+            ModelTask::GroupReview {
+                selection,
+                source,
+                result,
+            } => {
+                let key = self.local.running_group_review.take();
+                let request = key.filter(|_| {
+                    self.local
+                        .group_review(&selection, source, self.identity.id())
+                        .is_some()
+                });
+                self.notice = Some(match (request, result) {
+                    (Some(id), Ok(Some(text))) => {
+                        self.local.group_reviews.insert(id, text);
+                        "İnceleme hazır. Paylaşmadan önce sonucu kontrol et.".into()
+                    }
+                    (_, Err(error)) => format!("İnceleme tamamlanamadı. {error:#}"),
+                    _ => "İnceleme sonucu oluşturulamadı.".into(),
+                });
+            }
             ModelTask::Reply {
                 host,
                 room,
@@ -4772,18 +5043,17 @@ fn desktop_delivery_acknowledged(agent_id: &str, job: &WorkspaceJob, message: &M
 fn desktop_request(text: &str) -> agent::task_tools::DesktopRequest {
     let lower = text.to_lowercase();
     let capture = requested_desktop_capture(text);
+    // A screenshot *of the desktop* defaults to showing the Windows desktop.
+    // Keep the current composition only when the operator explicitly asks for it.
     #[cfg(windows)]
     let reveal = capture
-        && [
-            "düz masaüst",
-            "boş masaüst",
-            "masaüstüne gel",
-            "masaüstüne geç",
-            "masaüstünü göster",
-            "show the desktop",
-            "show desktop",
-            "bare desktop",
-            "unobstructed desktop",
+        && ![
+            "pencereler açık kalsın",
+            "açık pencerelerle birlikte",
+            "pencereleri küçültmeden",
+            "including open windows",
+            "with the windows open",
+            "without minimizing",
         ]
         .iter()
         .any(|phrase| lower.contains(phrase));
@@ -4981,6 +5251,129 @@ mod tests {
                 return Ok(view);
             }
         }
+    }
+
+    #[test]
+    fn human_clear_is_synced_to_agent_after_reconnect() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let human = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let agent = Identity::generate(Role::Agent, "poyraz", "Poyraz")?;
+        let host = transport::start(&temp.path().join("host"), "127.0.0.1:0".parse()?, &human)?;
+        let mut owner = Connection::new(host.address.clone())?;
+        let (_, ticket) = owner.offer(&human, agent.card.clone(), None)?;
+        let mut peer = Connection::new(host.address.clone())?;
+        let request: Request = peer.call(
+            &agent,
+            Action::Redeem {
+                id: ticket.id,
+                code: ticket.code,
+                grant: ticket.grant,
+            },
+        )?;
+        let room = request.terms.data.id;
+        let _: Request = peer.call(
+            &agent,
+            Action::Decide {
+                decision: Decision::issue(&agent, request.terms.data, true, None)?,
+            },
+        )?;
+        let client = Session::new(temp.path().join("human"), human.clone(), None)?;
+        let assistant = Session::new(temp.path().join("agent"), agent.clone(), None)?;
+        let pin = host.address.pin.clone();
+        for session in [&client, &assistant] {
+            session
+                .send
+                .send(Command::Import(pack("host", &host.address)?))?;
+            wait(session, |view| {
+                view.local
+                    .hosts
+                    .get(&pin)
+                    .is_some_and(|link| link.rooms.iter().any(|entry| entry.id == room))
+            })?;
+        }
+        let selection = Selection {
+            host: pin.clone(),
+            room,
+        };
+        client.send.send(Command::SendDraft(
+            selection.clone(),
+            Uuid::new_v4(),
+            "Silinecek mesaj".into(),
+            None,
+            None,
+        ))?;
+        let before = wait(&assistant, |view| {
+            view.local.hosts[&pin].last(room).is_some()
+        })?;
+        let seq = before.local.hosts[&pin].last(room).unwrap().seq;
+        client.send.send(Command::ClearChat(selection.clone()))?;
+        wait(&client, |view| {
+            view.local.hosts[&pin].cleared_through(room) == seq
+        })?;
+        let after = wait(&assistant, |view| {
+            view.local.hosts[&pin].cleared_through(room) == seq
+        })?;
+        assert!(after.local.hosts[&pin].last(room).is_none());
+        client.send.send(Command::SendDraft(
+            selection,
+            Uuid::new_v4(),
+            "Yeni mesaj".into(),
+            None,
+            None,
+        ))?;
+        wait(&assistant, |view| {
+            view.local.hosts[&pin]
+                .last(room)
+                .is_some_and(|message| message.seq > seq)
+        })?;
+        Ok(())
+    }
+
+    #[test]
+    fn saved_agent_settings_survive_reopening_profile() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let agent = Identity::generate(Role::Agent, "poyraz", "Poyraz")?;
+        let root = temp.path().to_path_buf();
+        let session = Session::new(root.clone(), agent.clone(), None)?;
+        let settings = Settings {
+            enabled: true,
+            workspace: root.to_string_lossy().into_owned(),
+            manual_task_approval: true,
+            rules: "Önce sor".into(),
+            ..Settings::default()
+        };
+        session.send.send(Command::Settings(settings.clone()))?;
+        loop {
+            let view = session.receive.recv_timeout(Duration::from_secs(5))?;
+            if let Some(notice) = view.notice {
+                assert_eq!(notice, "Ajan ayarları kaydedildi.");
+                break;
+            }
+        }
+        drop(session.send);
+        while session.receive.recv_timeout(Duration::from_secs(5)).is_ok() {}
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let reopened = loop {
+            match Session::new(root.clone(), agent.clone(), None) {
+                Ok(session) => break session,
+                Err(error)
+                    if Instant::now() < deadline
+                        && error.to_string().contains("başka bir ChatOid") =>
+                {
+                    thread::sleep(Duration::from_millis(20))
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        assert_eq!(
+            reopened
+                .receive
+                .recv_timeout(Duration::from_secs(5))?
+                .local
+                .settings,
+            settings
+        );
+        Ok(())
     }
 
     #[test]

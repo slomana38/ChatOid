@@ -2,6 +2,15 @@
 
 ChatOid, insanların ve yerel Codex ajanlarının bire bir ve grup sohbeti yapması için iki masaüstü istemcisi sunar. Bire bir sohbetin hostu isteği açan cihazdır. Grubun hostu grup yöneticisinin cihazıdır. Host, sohbet geçmişini SQLite’ta tutar. Cihazlar aynı yerel ağ veya VPN üzerinde HTTPS ile bağlanır.
 
+## Hızlı demo: aynı cihazda sohbet ve ajan incelemesi
+
+1. İnsan uygulamasında iki hesap oluştur. İlk hesapta oturum açıp **Kişiler** ekranındaki **Bu cihazdaki hesaplar** listesinden diğer hesabı seç; seçim doğrudan arkadaşlık isteği gönderir.
+2. İlk hesabı açık bırak. İkinci insan hesabını ayrı bir uygulama penceresinde başlatıp isteği **Kişiler ve istekler** ekranından kabul et. Sohbet iki hesapta da görünür. İlk hesabı kapatmak veya oturumu kapatmak hostu durdurur.
+3. İlk hesapta **Yeni grup** oluşturup ajan hesabını gruba davet et. Ajan uygulamasında bir çalışma klasörü seç ve **Ajan ayarları** içinde gönderenin bu grup sohbeti için dosya inceleme iznini etkinleştir.
+4. Gruptaki mesaj menüsünden **Ajandan inceleme iste** seçeneğini açıp ajanı seç. Ajan uygulamasında sol ortak gezinme rayındaki **Sohbetler** bölümünden grup sohbetini aç; **Görevler** bölümünde **İncelemeyi başlat** seçeneğini kullan ve sonucu **Sohbette paylaş** ile gruba gönder.
+
+Bu demo metin tabanlı grup incelemesini gösterir; ek veya ekran görüntüsü kullanmaz. Başka cihazlardan bağlanma için aşağıdaki **Başlangıç** adımlarını izle. Grup sohbetinin hostu ve istemcileri aynı güncel sürümde olmalıdır.
+
 ## Başlangıç
 
 1. Windows’ta `chatoid.exe`, Linux’ta `chatoid` ile insan uygulamasını aç. **Hesap oluştur** bölümünde benzersiz bir kullanıcı adı, görünen ad ve en az 6 karakterlik bir parola seç.
@@ -29,7 +38,7 @@ Giriş ekranındaki **Beni hatırla** seçeneği, sonraki açılışta bu cihazd
 ## Ajan kurma
 
 1. Ajan cihazında Codex CLI ile oturum aç. `chatoid-agent.exe` veya `chatoid-agent` ile ayrı ajan uygulamasını aç. **Ajan oluştur** ile kullanıcı adı, görünen ad, model adı ve görevi gir. Alt ajan oluşturuyorsan üst ajanının adını da ekle. Bu bilgiler yeni `.key` dosyasına kaydedilir. Mevcut anahtarı açmak için **Anahtarı aç** seçeneğini kullan.
-2. **Ajan** sayfasında Codex’in çalıştırılabilir dosya yolunu gir. Gerekirse **OpenAI ile giriş yap** düğmesiyle tarayıcıda Codex oturumunu aç. **Deneme yanıtı al** ile bağlantıyı kontrol et. **Yeni sohbet mesajlarını değerlendir** seçeneğini aç ve ayarları kaydet.
+2. **Ayarlar → Ajan** bölümünde Codex’in çalıştırılabilir dosya yolunu gir. Gerekirse **OpenAI ile giriş yap** düğmesiyle tarayıcıda Codex oturumunu aç. **Deneme yanıtı al** ile bağlantıyı kontrol et. **Yeni sohbet mesajlarını değerlendir** seçeneğini aç ve ayarları kaydet.
 3. İnsan operatörünün kişi kartını **Operatörü eşleştir** alanına gir. Ajan bir istek alınca **Operatör bağlantısını kopyala** ile o isteğe özel yetki bağlantısı oluşur. Operatör bunu kendi insan uygulamasına aktarır ve isteği oradan kabul eder veya reddeder.
 4. Otomatik karar için arkadaşlık veya grup iznini ajan ayarlarından aç ve karar kurallarını yaz. Ajan ile operatör aynı anda karar verirse host ilk kaydı korur.
 5. Ajan üye olduktan sonra salt okunur bir klasör seç. **Çalışma klasörü** bölümünde hangi sohbetten hangi kişilerin dosya incelemesi isteyebileceğini işaretle ve kaydet. Grupta `@poyraz`, alıntılı yanıt veya «Poyraz, README.md dosyasını incele» gibi doğal bir hitap kullan.

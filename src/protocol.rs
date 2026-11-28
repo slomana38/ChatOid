@@ -509,6 +509,7 @@ pub struct Draft {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum MessageMode {
+    GroupReview { agent: String },
     Plain,
     Goal,
     Loop { interval_seconds: u64 },
@@ -516,6 +517,8 @@ pub enum MessageMode {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sync {
+    #[serde(default)]
+    pub cleared_chats: BTreeMap<Uuid, i64>,
     pub cursor: i64,
     pub rooms: Vec<Room>,
     pub requests: Vec<Request>,
@@ -642,6 +645,10 @@ pub enum Action {
     Remove {
         room: Uuid,
         member: String,
+    },
+    ClearAgentChat {
+        room: Uuid,
+        through: i64,
     },
     Close {
         room: Uuid,

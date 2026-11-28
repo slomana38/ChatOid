@@ -382,7 +382,7 @@ fn real_goal_creates_workspace_file_and_marks_it_complete() -> Result<()> {
 #[ignore = "requires local Codex login and the interactive Windows desktop"]
 fn normal_message_delivers_desktop_image_without_job_or_capture_approval() -> Result<()> {
     let mut pair = AutomationPair::new(false, None)?;
-    let source = pair.send("Masaüstünün ekran görüntüsünü at.")?;
+    let source = pair.send("masaüstümün ekran görüntüsünü sohbete at.")?;
     let completed = wait_timeout(pair.session(), Duration::from_secs(120), |view| {
         view.local.hosts.get(&pair.host_pin).is_some_and(|link| {
             link.messages.values().any(|message| {
@@ -420,6 +420,25 @@ fn normal_message_delivers_desktop_image_without_job_or_capture_approval() -> Re
             .exists()
     );
     Ok(())
+}
+
+#[test]
+#[cfg(windows)]
+fn short_desktop_request_reveals_windows_desktop_by_default() {
+    for text in [
+        "masaüstümün ekran görüntüsünü sohbete at.",
+        "/goal masaüstümün ekran görüntüsünü sohbete at.",
+        "Send a screenshot of the desktop.",
+    ] {
+        assert!(desktop_request(text).reveal, "{text}");
+    }
+    for text in [
+        "Masaüstünün ekran görüntüsünü pencereleri küçültmeden sohbete at.",
+        "Masaüstünün ekran görüntüsünü gönderme.",
+        "ChatOid penceresinin ekran görüntüsünü gönder.",
+    ] {
+        assert!(!desktop_request(text).reveal, "{text}");
+    }
 }
 
 #[test]

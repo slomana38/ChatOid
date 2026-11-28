@@ -618,9 +618,18 @@ pub fn wallpaper(ui: &Ui, rect: Rect, settings: &super::preferences::Wallpaper) 
                 let id = egui::Id::new(("wallpaper", path));
                 let existing = ui
                     .ctx()
-                    .data(|data| data.get_temp::<egui::TextureHandle>(id));
-                let texture = existing.or_else(|| {
-                    let image = image::open(path).ok()?.into_rgba8();
+                    .data(|data| data.get_temp::<Option<egui::TextureHandle>>(id));
+                let load = || {
+                    let mut reader = image::ImageReader::open(path)
+                        .ok()?
+                        .with_guessed_format()
+                        .ok()?;
+                    let mut limits = image::Limits::default();
+                    limits.max_image_width = Some(1600);
+                    limits.max_image_height = Some(1200);
+                    limits.max_alloc = Some(32 * 1024 * 1024);
+                    reader.limits(limits);
+                    let image = reader.decode().ok()?.into_rgba8();
                     let cg = egui::ColorImage::from_rgba_unmultiplied(
                         [image.width() as usize, image.height() as usize],
                         image.as_raw(),
@@ -630,9 +639,13 @@ pub fn wallpaper(ui: &Ui, rect: Rect, settings: &super::preferences::Wallpaper) 
                         cg,
                         egui::TextureOptions::LINEAR,
                     );
-                    ui.ctx()
-                        .data_mut(|data| data.insert_temp(id, texture.clone()));
                     Some(texture)
+                };
+                let texture = existing.unwrap_or_else(|| {
+                    let loaded = load();
+                    ui.ctx()
+                        .data_mut(|data| data.insert_temp(id, loaded.clone()));
+                    loaded
                 });
                 if let Some(texture) = texture {
                     let size = texture.size_vec2();

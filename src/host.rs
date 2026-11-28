@@ -28,6 +28,7 @@ use crate::{
 const SCHEMA: &str = "
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS cleared_chats (room TEXT PRIMARY KEY, seq INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS host (owner TEXT NOT NULL, pin TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, card TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rooms (
@@ -320,6 +321,7 @@ impl Host {
                     "SELECT EXISTS(SELECT 1 FROM messages s JOIN rooms r ON r.id=s.room
                      WHERE s.seq=?1 AND s.room=?2 AND s.withdrawn=0 AND s.undo_deadline_ms<?3
                        AND r.closed=0 AND s.actor<>?4
+                       AND s.seq>COALESCE((SELECT c.seq FROM cleared_chats c WHERE c.room=s.room),0)
                        AND EXISTS(SELECT 1 FROM members a WHERE a.room=s.room AND a.actor=?4 AND a.through_seq IS NULL AND s.seq>a.after_seq)
                        AND EXISTS(SELECT 1 FROM members h WHERE h.room=s.room AND h.actor=s.actor AND h.through_seq IS NULL AND s.seq>h.after_seq))",
                     params![seq, room.to_string(), now_ms(), id], |r| r.get(0),
@@ -378,6 +380,28 @@ impl Host {
                     "Yalnızca grup yöneticisi üye çıkarabilir"
                 );
                 finish_membership(&db, room, &member)?;
+                Value::Null
+            }
+            Action::ClearAgentChat { room, through } => {
+                let (_, group, _) = room_settings(&db, room)?;
+                ensure!(
+                    !group && actor.data.role == Role::Human && active_member(&db, room, id)?,
+                    "İnsan katılımcı gerekli"
+                );
+                let mut statement = db.prepare("SELECT p.card FROM profiles p JOIN members m ON m.actor=p.id WHERE m.room=?1 AND m.through_seq IS NULL")?;
+                let cards = statement
+                    .query_map([room.to_string()], |row| row.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                ensure!(
+                    cards.iter().any(|card| serde_json::from_str::<Card>(card)
+                        .is_ok_and(|card| card.data.role == Role::Agent)),
+                    "Ajan sohbeti gerekli"
+                );
+                ensure!(
+                    through >= 0 && through <= high_water(&db)?,
+                    "Geçersiz mesaj sınırı"
+                );
+                db.execute("INSERT INTO cleared_chats VALUES(?1,?2) ON CONFLICT(room) DO UPDATE SET seq=MAX(seq,excluded.seq)", params![room.to_string(), through])?;
                 Value::Null
             }
             Action::Close { room } => {
@@ -901,7 +925,20 @@ impl Host {
                 .query_map([actor], |row| row.get(0))?
                 .collect::<rusqlite::Result<Vec<i64>>>()?
         };
+        let cleared_chats = {
+            let mut statement = db.prepare("SELECT c.room,c.seq FROM cleared_chats c WHERE EXISTS(SELECT 1 FROM members m WHERE m.room=c.room AND m.actor=?1)")?;
+            let entries = statement
+                .query_map([actor], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            entries
+                .into_iter()
+                .map(|(room, seq)| Ok((Uuid::parse_str(&room)?, seq)))
+                .collect::<Result<BTreeMap<_, _>>>()?
+        };
         Ok(json!(Sync {
+            cleared_chats,
             cursor,
             rooms,
             requests,
@@ -1389,6 +1426,21 @@ fn send(
         !closed && active_member(db, draft.room, author)?,
         "Sohbete gönderme yetkisi yok"
     );
+    if let Some(MessageMode::GroupReview { agent }) = &draft.mode {
+        ensure!(
+            group
+                && draft.reply.is_some()
+                && draft.attachment.is_none()
+                && binary.is_none()
+                && draft.invitation.is_none(),
+            "İnceleme isteği grupta bir mesaja yanıt olmalı"
+        );
+        let target = profile(db, agent)?;
+        ensure!(
+            target.data.role == Role::Agent && active_member(db, draft.room, agent)?,
+            "Ajan bu grubun üyesi değil"
+        );
+    }
     if binary.is_some() && actor.data.role == Role::Agent {
         let source = draft
             .reply

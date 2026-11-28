@@ -111,6 +111,12 @@ pub fn call(
     let args = params["arguments"]
         .as_object()
         .context("Pencere eylemi parametreleri geçersiz")?;
+    ensure!(
+        !tools.desktop_request.reveal
+            || params["tool"] != "chatoid_window_image"
+            || args.get("share_in_chat").and_then(Value::as_bool) != Some(true),
+        "Masaüstü görüntüsünü göndermek için chatoid_desktop_image kullan"
+    );
     if params["tool"] == "chatoid_desktop_text" {
         ensure!(
             tools.desktop_request.text_file,
@@ -178,7 +184,9 @@ pub fn call(
         };
         tools.approve_desktop_capture(share, action.into(), cancelled)?;
         let image = if tools.desktop_request.reveal {
-            capture_revealed_desktop(cancelled)?
+            let image = capture_revealed_desktop(cancelled)?;
+            tools.record_revealed_desktop_capture();
+            image
         } else {
             capture_desktop()?
         };

@@ -67,20 +67,12 @@ pub fn run(role: Role) -> Result<()> {
     } else {
         "ChatOid Ajan"
     };
-    let size = if role == Role::Human {
-        [1080., 720.]
-    } else {
-        [580., 670.]
-    };
+    let size = [1080., 720.];
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size(size)
             .with_icon(visual::app_icon(role))
-            .with_min_inner_size(if role == Role::Human {
-                [720., 505.]
-            } else {
-                [440., 460.]
-            }),
+            .with_min_inner_size([720., 505.]),
         ..Default::default()
     };
     eframe::run_native(
@@ -194,7 +186,6 @@ struct App {
     profile_pane: Option<ProfilePane>,
     profile_focus_editor: bool,
     profile_return_focus: Option<egui::Id>,
-    workspace_jobs_opener: Option<egui::Id>,
     contact_target: Option<crate::identity::Signed<crate::protocol::ContactRoute>>,
     pending_removal: Option<Selection>,
     pending_clear: Option<(Selection, String)>,
@@ -222,11 +213,7 @@ impl App {
             identity: None,
             session: None,
             view: None,
-            page: if role == Role::Human {
-                Page::Chats
-            } else {
-                Page::Agent
-            },
+            page: Page::Chats,
             signing_up: false,
             handle: String::new(),
             name: String::new(),
@@ -271,7 +258,6 @@ impl App {
             profile_pane: None,
             profile_focus_editor: false,
             profile_return_focus: None,
-            workspace_jobs_opener: None,
             contact_target: None,
             pending_removal: None,
             pending_clear: None,
@@ -531,6 +517,9 @@ impl App {
             if let Some(host) = &view.host {
                 self.bind = host.socket.to_string();
             }
+            if self.settings == view.local.settings {
+                self.settings_dirty = false;
+            }
             if !self.settings_dirty {
                 self.settings = view.local.settings.clone();
             }
@@ -730,10 +719,44 @@ impl App {
             } else if self.signing_up {
                 self.agent_profile_fields(ui, &mut fields);
             } else {
+                ui.label("Bu cihazdaki ajanı aç");
+                let accounts = self.profile_root().join("accounts");
+                let mut saved = std::fs::read_dir(accounts)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .filter(|path| path.extension().is_some_and(|ext| ext == "key"))
+                    .filter_map(|path| {
+                        Identity::load(&path, Role::Agent, None)
+                            .ok()
+                            .map(|identity| (path, identity))
+                    })
+                    .collect::<Vec<_>>();
+                saved.sort_by(|a, b| a.1.card.data.name.cmp(&b.1.card.data.name));
+                for (path, identity) in saved {
+                    if ui
+                        .button(format!(
+                            "{} · @{}",
+                            identity.card.data.name, identity.card.data.handle
+                        ))
+                        .clicked()
+                    {
+                        self.agent_path = path.to_string_lossy().into_owned();
+                        self.handle = identity.card.data.handle.clone();
+                    }
+                }
+                if ui.button("Anahtar dosyası seç…").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("ChatOid ajan anahtarı", &["key"])
+                        .pick_file()
+                {
+                    self.agent_path = path.to_string_lossy().into_owned();
+                }
                 fields.push(auth_input(
                     ui,
-                    ".key dosyası (isteğe bağlı)",
-                    "Dosyanın tam yolu",
+                    "Seçilen anahtar dosyası",
+                    "Dosya seç veya tam yolunu gir",
                     &mut self.agent_path,
                 ));
             }
@@ -956,12 +979,7 @@ impl App {
                             })
                             .sum::<usize>()
                     });
-                    if self.role == Role::Agent {
-                        nav(ui, &mut self.page, Page::Agent, "Ajan");
-                        nav(ui, &mut self.page, Page::Contacts, "Kişiler");
-                        nav(ui, &mut self.page, Page::Host, "Host");
-                        nav(ui, &mut self.page, Page::Settings, "Ayarlar");
-                    } else if pending + count > 0 {
+                    if pending + count > 0 {
                         ui.weak(format!("{pending} istek · {count} okunmamış arşiv"));
                     }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1010,26 +1028,27 @@ impl App {
                     });
                 });
             });
-        if self.role == Role::Human {
-            egui::SidePanel::left("main-rail")
-                .exact_width(55.)
-                .resizable(false)
-                .frame(Frame::new().fill(colors.panel).inner_margin(5))
-                .show(ctx, |ui| {
-                    for (page, icon, label) in [
-                        (Page::Chats, Outline::Chat, "Sohbetler"),
-                        (Page::Archive, Outline::Archive, "Arşivlenenler"),
-                        (Page::Contacts, Outline::People, "Kişiler ve istekler"),
-                        (Page::Host, Outline::Host, "Host"),
-                        (Page::Settings, Outline::Settings, "Ayarlar"),
-                        (Page::Profile, Outline::Agent, "Profilim"),
-                    ] {
-                        if visual::rail_button(ui, icon, label, self.page == page).clicked() {
-                            self.page = page;
-                        }
+        egui::SidePanel::left("main-rail")
+            .exact_width(55.)
+            .resizable(false)
+            .frame(Frame::new().fill(colors.panel).inner_margin(5))
+            .show(ctx, |ui| {
+                for (page, icon, label) in [
+                    (Page::Chats, Outline::Chat, "Sohbetler"),
+                    (Page::Archive, Outline::Archive, "Arşivlenenler"),
+                    (Page::Agent, Outline::Agent, "Görevler"),
+                    (Page::Contacts, Outline::People, "Kişiler ve istekler"),
+                    (Page::Host, Outline::Host, "Bağlantılar"),
+                    (Page::Settings, Outline::Settings, "Ayarlar"),
+                    (Page::Profile, Outline::Agent, "Profilim"),
+                ] {
+                    if (page != Page::Agent || self.role == Role::Agent)
+                        && visual::rail_button(ui, icon, label, self.page == page).clicked()
+                    {
+                        self.page = page;
                     }
-                });
-        }
+                }
+            });
         if !self.notice.is_empty() {
             egui::TopBottomPanel::bottom("status")
                 .frame(Frame::new().fill(colors.raised).inner_margin(5))
@@ -1136,9 +1155,6 @@ impl App {
                 if page == Page::Profile {
                     self.profile_side_panel(ctx);
                 }
-                if page == Page::Agent {
-                    self.workspace_jobs_panel(ctx);
-                }
                 egui::CentralPanel::default()
                     .frame(
                         Frame::new()
@@ -1186,10 +1202,13 @@ impl App {
             "Görünüm ve paylaşım tercihleri",
         );
         ui.horizontal_wrapped(|ui| {
-            for (index, label) in ["Görünüm", "Sohbetler", "Bağlantı", "Gizlilik"]
+            for (index, label) in ["Görünüm", "Sohbetler", "Bağlantı", "Gizlilik", "Ajan"]
                 .iter()
                 .enumerate()
             {
+                if index == 4 && self.role != Role::Agent {
+                    continue;
+                }
                 if ui
                     .selectable_label(self.settings_tab == index, *label)
                     .clicked()
@@ -1202,6 +1221,7 @@ impl App {
         match self.settings_tab {
             0 | 1 => self.wallpaper_settings(ui),
             2 => self.host(ui),
+            4 if self.role == Role::Agent => self.agent_settings(ui),
             _ => {
                 if ui
                     .checkbox(
@@ -1742,7 +1762,7 @@ impl App {
                         .size(19.)
                         .strong(),
                     );
-                    if !archive {
+                    if !archive && self.role == Role::Human {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             let toggle = if self.new_group_open {
                                 ui.small_button("×").on_hover_text("Grup formunu kapat")
@@ -1857,6 +1877,8 @@ impl App {
                     ("Sohbetler açılıyor", "Yerel kayıtlar yükleniyor.")
                 } else if archive {
                     ("Arşiv boş", "Arşivlediğin konuşmalar burada görünür.")
+                } else if self.view.as_ref().is_some_and(|view| view.local.hosts.values().any(|link| !link.rooms.is_empty())) {
+                    ("Listeden bir sohbet seç", "Konuşmaya devam etmek için soldaki sohbetlerden birini aç.")
                 } else {
                     (
                         "İlk sohbetini başlat",
@@ -2401,7 +2423,9 @@ impl App {
                     .and_then(|state| state.cursor.char_range())
                     .map(|range| range.primary.index)
                     .unwrap_or_else(|| self.draft.chars().count());
-                let slash_token = slash_command_token(&self.draft, cursor_char);
+                let slash_token = (self.role == Role::Human)
+                    .then(|| slash_command_token(&self.draft, cursor_char))
+                    .flatten();
                 let suggestions = slash_token
                     .as_ref()
                     .map(|(_, _, query)| slash_command_suggestions(query))
@@ -2499,6 +2523,7 @@ impl App {
                                 }
                             });
                         });
+                        if self.role == Role::Human {
                         ui.menu_button("Komutlar", |ui| {
                             ui.set_min_width(210.);
                             for command in ["/loop", "/goal"] {
@@ -2524,6 +2549,7 @@ impl App {
                                 }
                             }
                         });
+                        }
                         let width = (ui.available_width() - 42.).max(40.);
                         let field = ui
                             .allocate_ui_with_layout(
@@ -2606,6 +2632,7 @@ impl App {
                             MessageMode::Goal => (Outline::Goal, "Hedef"),
                             MessageMode::Loop { .. } => (Outline::Loop, "Döngü"),
                             MessageMode::Plain => (Outline::Chat, "Düz metin"),
+                            MessageMode::GroupReview { .. } => (Outline::Agent, "İnceleme isteği"),
                         };
                         visual::label_icon(ui, icon, RichText::new(label).color(colors.accent));
                         if let MessageMode::Loop { interval_seconds } = mode {
@@ -2635,9 +2662,13 @@ impl App {
                     let draft = self.current_draft();
                     if self.submitted.as_ref().is_none_or(|(_, _, previous)| previous != &draft) {
                         let id = uuid::Uuid::new_v4();
-                        let wire_mode = draft.mode.clone().or_else(|| {
-                            (crate::session::automation::contains_command(&draft.text) && !management).then_some(MessageMode::Plain)
-                        });
+                        let wire_mode = if self.role == Role::Human {
+                            draft.mode.clone().or_else(|| {
+                                (crate::session::automation::contains_command(&draft.text) && !management).then_some(MessageMode::Plain)
+                            })
+                        } else {
+                            None
+                        };
                         self.command(Command::SendModeDraft(selection.clone(), id, draft.text.clone(),
                             draft.reply.as_ref().map(|quote| quote.0), draft.attachment.clone(), wire_mode));
                         self.submitted = Some((selection.clone(), id, draft));
@@ -2743,16 +2774,22 @@ impl App {
                                 .is_some_and(|host| host.messages.contains_key(&source.id))
                         });
                         if !cached {
-                            self.command(Command::History(selection.clone(), source.id + 1));
+                            self.command(Command::History(
+                                selection.clone(),
+                                source.id.saturating_add(1),
+                            ));
                         }
                     }
                 }
                 if let Some(file) = &message.attachment {
                     let mut open = false;
                     if let Some(preview) = &file.preview {
-                        open |=
-                            visual::attachment_preview(ui, preview, (&selection.host, message.seq))
-                                .is_some_and(|response| response.clicked());
+                        open |= visual::attachment_preview(
+                            ui,
+                            preview,
+                            (self.id(), &selection.host, message.seq),
+                        )
+                        .is_some_and(|response| response.clicked());
                     }
                     let is_image = file.preview.is_some()
                         || [".jpg", ".jpeg", ".png"]
@@ -2935,6 +2972,38 @@ impl App {
                         }
                     }
                 }
+                if self.role == Role::Human
+                    && room.group
+                    && room.active
+                    && !room.closed
+                    && !matches!(message.mode, Some(MessageMode::GroupReview { .. }))
+                    && room
+                        .members
+                        .iter()
+                        .any(|card| card.data.role == Role::Agent)
+                {
+                    ui.menu_button("Ajandan inceleme iste", |ui| {
+                        for card in room
+                            .members
+                            .iter()
+                            .filter(|card| card.data.role == Role::Agent)
+                        {
+                            if ui.button(&card.data.name).clicked() {
+                                self.command(Command::SendModeDraft(
+                                    selection.clone(),
+                                    uuid::Uuid::new_v4(),
+                                    format!("@{} · İnceleme isteği", card.data.handle),
+                                    Some(message.seq),
+                                    None,
+                                    Some(MessageMode::GroupReview {
+                                        agent: card.data.key.clone(),
+                                    }),
+                                ));
+                                ui.close();
+                            }
+                        }
+                    });
+                }
                 if ui.button("Yanıtla").clicked() {
                     self.reply = Some((
                         message.seq,
@@ -3079,6 +3148,7 @@ impl App {
                 let input = ui.add_sized(
                     [ui.available_width(), 36.],
                     egui::TextEdit::singleline(&mut self.import)
+                        .id(egui::Id::new("contact-import"))
                         .hint_text("ChatOid kodunu buraya yapıştır")
                         .vertical_align(Align::Center)
                         .margin(egui::Margin::symmetric(10, 5)),
@@ -3102,7 +3172,7 @@ impl App {
                         && input.lost_focus()
                         && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
-                    let code = std::mem::take(&mut self.import);
+                    let code = self.import.clone();
                     if code.trim().starts_with("chatoid:contact:") {
                         match crate::identity::unpack("contact", &code).and_then(|route| {
                             crate::protocol::ContactRoute::validate(&route)?;
@@ -3123,8 +3193,8 @@ impl App {
                 import(&mut columns[1]);
             });
         } else {
-            share(ui);
             import(ui);
+            share(ui);
         }
         ui.add_space(12.);
         self.local_people(ui, &local);
@@ -3285,7 +3355,7 @@ impl App {
                     .button(format!("{} · @{}", card.data.name, card.data.handle))
                     .clicked()
                 {
-                    self.command(Command::Offer(card));
+                    self.command(Command::OfferLocal(card));
                 }
             }
         }
@@ -3297,7 +3367,7 @@ impl App {
                 ui.set_max_width(370.);
                 ui.heading("Sohbeti temizle");
                 ui.label(format!(
-                    "{} sohbetindeki mevcut mesajlar yalnızca bu hesabın görünümünden kalkacak.",
+                    "{} sohbetindeki mevcut mesajlar temizlenecek. Bir ajanla sohbet ediyorsan ajan tarafındaki geçmiş ve görev kayıtları da temizlenir.",
                     name
                 ));
                 ui.add_space(8.);
@@ -3448,7 +3518,8 @@ impl App {
         let status = match request.status {
             Status::Pending if local.group_decision_waiting(t.id) => "Doğrulama bekliyor",
             Status::Pending if local.introduction_waiting(t.id) => "Teslim bekliyor",
-            Status::Pending => "Bekliyor",
+            Status::Pending if outgoing => "İstek gönderildi · Karşı tarafın kabulü bekleniyor",
+            Status::Pending => "Kararını bekliyor",
             Status::Accepted => "Kabul edildi",
             Status::Rejected => "Reddedildi",
             Status::Expired => "Süresi doldu",
@@ -3501,7 +3572,7 @@ impl App {
                         ));
                     }
                 }
-            } else if request.status == Status::Accepted && self.role == Role::Human {
+            } else if request.status == Status::Accepted {
                 let room = t.room.unwrap_or(t.id);
                 if local
                     .hosts
@@ -3527,7 +3598,7 @@ impl App {
         visual::page_heading(
             ui,
             Outline::Host,
-            "Host",
+            "Bağlantılar",
             "Bu cihazın bağlantısını ve kayıtlı hostları yönet.",
         );
         let address = self.view.as_ref().and_then(|v| v.host.clone());
@@ -3621,13 +3692,16 @@ impl App {
                             self.notice = format!("{error:#}");
                         }
                     });
-                    field(
-                        ui,
-                        "IP adresi ve port",
-                        &mut self.bind,
-                        "192.168.1.20:47821",
-                    );
-                    if visual::work_tab(ui, Outline::Host, "Bu cihazı host yap", true).clicked() {
+                    ui.collapsing("Elle bağlantı ayarları", |ui| {
+                        field(
+                            ui,
+                            "IP adresi ve port",
+                            &mut self.bind,
+                            "192.168.1.20:47821",
+                        );
+                    });
+                    if visual::work_tab(ui, Outline::Host, "Bu cihazda ağ başlat", true).clicked()
+                    {
                         match self.bind.trim().parse() {
                             Ok(bind) => self.command(Command::Start(bind)),
                             Err(_) => {
@@ -3668,7 +3742,7 @@ impl App {
                 Outline::Host,
                 RichText::new("Kayıtlı hostlar").heading(),
             );
-            if visual::work_tab(ui, Outline::Link, "Başka hosta bağlan", false).clicked() {
+            if visual::work_tab(ui, Outline::Link, "Bir ağa katıl", false).clicked() {
                 self.page = Page::Contacts;
             }
         });
@@ -3695,14 +3769,44 @@ impl App {
     }
 
     fn agent(&mut self, ui: &mut Ui) {
-        let local = self
-            .view
-            .as_ref()
-            .map(|v| v.local.clone())
-            .unwrap_or_default();
+        visual::page_heading(
+            ui,
+            Outline::Agent,
+            "Görevler",
+            "Bekleyen istekleri onayla ve çalışan görevleri izle.",
+        );
+        let Some(view) = &self.view else {
+            ui.spinner();
+            ui.label("Kayıtlı ayarlar yükleniyor…");
+            return;
+        };
+        let local = view.local.clone();
+        if local.operator.is_none() || !local.settings.workspace_jobs {
+            if ui.button("Ajan ayarlarını aç").clicked() {
+                self.settings_tab = 4;
+                self.page = Page::Settings;
+            }
+        }
+        self.group_reviews(ui, &local);
+        self.workspace_jobs(ui, &local);
+    }
+
+    fn agent_settings(&mut self, ui: &mut Ui) {
+        let Some(view) = &self.view else {
+            ui.spinner();
+            ui.label("Kayıtlı ayarlar yükleniyor…");
+            return;
+        };
+        let local = view.local.clone();
+        let previous = self.settings.clone();
+        ui.weak(if self.settings_dirty {
+            "Kaydediliyor… Geçersiz alanlar düzeltilene kadar korunur."
+        } else {
+            "Kaydedildi · Bu cihazda otomatik kayıt açık."
+        });
         if local.operator.is_none() || !self.settings.workspace_jobs {
             visual::profile_section(ui, Outline::Agent, "Codex görevlerini hazırla", |ui| {
-                ui.label("Operatör eşleştikten sonra bire bir mesajlar yerel Codex'te çalışır. İsteğe bağlı olarak ayrı bir klasör ve her istek için onay ayarlayabilirsin.");
+                ui.label("Görev gönderecek kişiyi operatör olarak eşleştir. Kişi listede yoksa aşağıdaki alana ChatOid kişi kartını yapıştır.");
                 visual::status(
                     ui,
                     if local.operator.is_some() {
@@ -3726,66 +3830,25 @@ impl App {
                         }
                     }
                 }
-                visual::status(
-                    ui,
-                    if self.settings.workspace.is_empty() {
-                        "Varsayılan özel çalışma alanı kullanılacak"
-                    } else {
-                        "Çalışma klasörü seçildi"
-                    },
-                    true,
-                );
-                #[cfg(any(windows, target_os = "linux"))]
-                if ui.button("Çalışma klasörü seç").clicked()
-                    && let Some(path) = rfd::FileDialog::new().pick_folder()
-                {
-                    self.settings.workspace = path.to_string_lossy().into_owned();
-                    self.settings_dirty = true;
-                }
-                if ui.button("İsteğe bağlı ayrı görev hesabı ekle").clicked() {
-                    self.command(Command::SignInTaskCodex(self.settings.codex.clone()));
-                }
                 if ui
                     .add_enabled(
                         local.operator.is_some(),
-                        egui::Button::new("Görev ayarlarını kaydet ve etkinleştir"),
+                        egui::Button::new("Operatör görevlerini etkinleştir"),
                     )
                     .clicked()
                 {
                     self.settings.workspace_jobs = true;
-                    self.command(Command::Settings(self.settings.clone()));
-                    self.settings_dirty = false;
+                    self.settings_dirty = true;
                 }
                 ui.weak("Eşleşmiş operatörün bire bir istekleri Codex'te çalışır. Ayrı onay seçeneği ve çalışma klasörü aşağıdan ayarlanabilir.");
             });
             ui.add_space(12.);
         }
-        ui.horizontal_wrapped(|ui| {
-            visual::label_icon(ui, Outline::Agent, RichText::new("Ajan kimliği").heading());
-            let pending = local
-                .jobs
-                .iter()
-                .filter(|job| matches!(job.status, crate::session::WorkspaceJobStatus::Pending))
-                .count();
-            let label = if let Some(approval) = &local.task_approval {
-                if approval.file || approval.title == "Masaüstü metin dosyası" {
-                    "Dosya onayı bekliyor"
-                } else {
-                    "Pencere onayı bekliyor"
-                }
-                .into()
-            } else if pending > 0 {
-                format!("Codex görevleri ({pending})")
-            } else {
-                "Codex görevleri".into()
-            };
-            let open = self.workspace_jobs_opener.is_some();
-            let button = visual::work_tab(ui, Outline::Chat, &label, open);
-            if button.clicked() {
-                self.workspace_jobs_opener = (!open).then_some(button.id);
-                ui.ctx().request_repaint();
-            }
-        });
+        visual::label_icon(
+            ui,
+            Outline::Agent,
+            RichText::new("Kimlik ve operatör").heading(),
+        );
         if let Some(identity) = self.identity.as_ref() {
             ui.label(format!(
                 "{}  @{}",
@@ -3855,7 +3918,7 @@ impl App {
         visual::label_icon(
             ui,
             Outline::Archive,
-            RichText::new("Çalışma klasörü").heading(),
+            RichText::new("Görevler ve erişim izinleri").heading(),
         );
         if visual::work_tab(
             ui,
@@ -3873,6 +3936,14 @@ impl App {
             &mut self.settings.workspace,
             "Klasörün tam yolu",
         );
+        if !self.settings.workspace.is_empty()
+            && !std::path::Path::new(&self.settings.workspace).is_dir()
+        {
+            ui.colored_label(
+                egui::Color32::LIGHT_RED,
+                "Bu klasör bulunamadı. Son kayıtlı klasör kullanılacak.",
+            );
+        }
         #[cfg(any(windows, target_os = "linux"))]
         if visual::work_tab(ui, Outline::Archive, "Çalışma klasörü seç", false).clicked()
             && let Some(path) = rfd::FileDialog::new().pick_folder()
@@ -4006,50 +4077,6 @@ impl App {
                     .desired_width(f32::INFINITY),
             )
             .changed();
-        if ui.button("Ayarları kaydet").clicked() {
-            self.settings_dirty = false;
-            self.command(Command::Settings(self.settings.clone()));
-        }
-    }
-
-    fn workspace_jobs_panel(&mut self, ctx: &UiContext) {
-        let Some(opener) = self.workspace_jobs_opener else {
-            return;
-        };
-        let escape =
-            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
-        if escape
-            || right_drawer(
-                ctx,
-                self.role,
-                "workspace-jobs-dock",
-                Outline::Agent,
-                "Codex görevleri",
-                |ui| {
-                    let local = self
-                        .view
-                        .as_ref()
-                        .map(|view| view.local.clone())
-                        .unwrap_or_default();
-                    self.workspace_jobs(ui, &local);
-                },
-            )
-        {
-            self.workspace_jobs_opener = None;
-            ctx.memory_mut(|memory| memory.request_focus(opener));
-            ctx.request_repaint();
-        }
-    }
-
-    fn workspace_jobs(&mut self, ui: &mut Ui, local: &crate::session::Local) {
-        use crate::session::{WorkspaceDecision, WorkspaceJobStatus};
-        if !local.settings.workspace_jobs && local.jobs.is_empty() {
-            ui.weak("Ajan ayarlarından Codex görevlerini etkinleştir.");
-            return;
-        }
-        if local.jobs.is_empty() {
-            ui.weak("Eşleşmiş operatör bire bir isteklerini gönderebilir; /goal kalıcı hedefleri izler.");
-        }
         egui::CollapsingHeader::new("MCP bağlantıları").show(ui, |ui| {
             if ui
                 .button("Bağlantıları ve araçları listele")
@@ -4086,19 +4113,104 @@ impl App {
                 }
             }
         });
-        if local
-            .jobs
-            .iter()
-            .any(|job| job.status == WorkspaceJobStatus::Pending)
-            && ui
-                .button(if local.task_models.is_empty() {
-                    "Codex modellerini yükle"
-                } else {
-                    "Codex modellerini yenile"
-                })
-                .clicked()
+        let invalid_workspace = !self.settings.workspace.is_empty()
+            && !std::path::Path::new(&self.settings.workspace).is_dir();
+        if invalid_workspace {
+            ui.label("Çalışma klasörü bulunamadı. Var olan bir klasör seç veya varsayılan için yolu temizle. Diğer geçerli tercihler kaydedilir.");
+            if ui.button("Kayıtlı çalışma klasörüne dön").clicked() {
+                self.settings.workspace = local.settings.workspace.clone();
+            }
+        }
+        if previous != self.settings
+            || (self.settings_dirty && ui.button("Kaydetmeyi yeniden dene").clicked())
         {
-            self.command(Command::LoadTaskModels);
+            let mut settings = self.settings.clone();
+            if invalid_workspace {
+                settings.workspace = local.settings.workspace.clone();
+            }
+            self.command(Command::Settings(settings));
+        }
+    }
+
+    fn group_reviews(&mut self, ui: &mut Ui, local: &crate::session::Local) {
+        let agent = self.id().to_owned();
+        for (host, link) in &local.hosts {
+            for message in link.messages.values().rev() {
+                if !matches!(&message.mode, Some(MessageMode::GroupReview { agent: target }) if target == &agent)
+                {
+                    continue;
+                }
+                let selection = Selection {
+                    host: host.clone(),
+                    room: message.room,
+                };
+                let Some((room, request)) = local.group_review(&selection, message.seq, &agent)
+                else {
+                    continue;
+                };
+                let key = format!("message/{host}/{}", message.seq);
+                if local.group_review_finished(&selection, message.seq) {
+                    continue;
+                }
+                visual::profile_section(ui, Outline::Agent, "Ekip incelemesi", |ui| {
+                    ui.strong(format!("{} · {}", request.author.data.name, room.name));
+                    if let Some(quote) = &request.reply {
+                        ui.label(&quote.text);
+                    }
+                    if let Some(text) = local.group_reviews.get(&key) {
+                        ui.strong("Sohbette görünecek sonuç");
+                        ui.label(text);
+                        if ui.add(visual::primary(ui, "Sohbette paylaş")).clicked() {
+                            self.command(Command::ShareGroupReview(selection.clone(), request.seq));
+                        }
+                    } else if local.running_group_review.as_ref() == Some(&key) {
+                        ui.spinner();
+                        ui.label("İnceleme sürüyor…");
+                    } else {
+                        ui.label(format!(
+                            "Salt okunur · {}",
+                            if local.settings.workspace.is_empty() {
+                                "Önce çalışma klasörünü seç"
+                            } else {
+                                &local.settings.workspace
+                            }
+                        ));
+                        ui.horizontal_wrapped(|ui| {
+                            if ui
+                                .add_enabled(
+                                    !local.settings.workspace.is_empty(),
+                                    visual::primary(ui, "İncelemeyi başlat"),
+                                )
+                                .clicked()
+                            {
+                                self.command(Command::DecideGroupReview(
+                                    selection.clone(),
+                                    request.seq,
+                                    true,
+                                ));
+                            }
+                            if ui.button("Reddet").clicked() {
+                                self.command(Command::DecideGroupReview(
+                                    selection.clone(),
+                                    request.seq,
+                                    false,
+                                ));
+                            }
+                        });
+                    }
+                });
+            }
+        }
+    }
+
+    fn workspace_jobs(&mut self, ui: &mut Ui, local: &crate::session::Local) {
+        use crate::session::{WorkspaceDecision, WorkspaceJobStatus};
+        if !local.settings.workspace_jobs && local.jobs.is_empty() {
+            ui.weak("Ajan ayarlarından Codex görevlerini etkinleştir.");
+            return;
+        }
+        if local.jobs.is_empty() {
+            ui.weak("Eşleşmiş operatör bire bir isteklerini gönderebilir; /goal kalıcı hedefleri izler.");
         }
         if let Some(approval) = &local.task_approval {
             let (icon, title, action) = if approval.file {
@@ -4140,12 +4252,21 @@ impl App {
                 ui.weak("Linux ekran görüntüleri masaüstü izin penceresi üzerinden alınır.");
             }
         }
-        for job in local.jobs.iter().rev().take(12) {
+        let mut jobs = local.jobs.iter().rev().collect::<Vec<_>>();
+        jobs.sort_by_key(|job| match job.status {
+            WorkspaceJobStatus::Pending => 0,
+            WorkspaceJobStatus::Running => 1,
+            _ => 2,
+        });
+        for job in jobs.into_iter().take(12) {
             ui.push_id((job.id, job.approval_round), |ui| {
                 if job.continuation.is_some() {
                     ui.weak(if job.forked { "Yeni Codex görev kolu" } else { "Codex görevinin devamı" });
                 }
+                let requester = local.contacts.get(&job.actor).map(|card| card.data.name.as_str()).unwrap_or(&job.actor);
+                ui.strong(format!("Gönderen · {requester}"));
                 ui.label(&job.task);
+                ui.weak(format!("Erişim · {}", local.settings.task_access.label()));
                 ui.weak(job.directory.display().to_string());
                 if let Some(name) = &job.attachment {
                     visual::label_icon(ui, Outline::Attachment, RichText::new(name).strong());
@@ -4701,7 +4822,13 @@ impl eframe::App for App {
         self.update_view(ctx);
         if ctx.input(|input| input.viewport().close_requested()) {
             self.save_preferences();
-            return;
+            if self.settings_dirty {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.notice =
+                    "Kaydedilmemiş ayarlar var. Ayarları kontrol edip yeniden kapat.".into();
+            } else {
+                return;
+            }
         }
         if self.identity.is_none() {
             self.viewer.close();
@@ -4769,20 +4896,6 @@ fn field(ui: &mut Ui, label: &str, value: &mut String, placeholder: &str) -> boo
             .margin(egui::Margin::symmetric(10, 5)),
     )
     .changed()
-}
-fn nav(ui: &mut Ui, page: &mut Page, choice: Page, label: &str) {
-    let icon = match choice {
-        Page::Chats => Outline::Chat,
-        Page::Archive => Outline::Archive,
-        Page::Contacts => Outline::People,
-        Page::Host => Outline::Host,
-        Page::Agent => Outline::Agent,
-        Page::Settings => Outline::Settings,
-        Page::Profile => Outline::People,
-    };
-    if visual::work_tab(ui, icon, label, *page == choice).clicked() {
-        *page = choice;
-    }
 }
 fn task_review_picker(ui: &mut Ui) -> Option<crate::agent::app_server::ReviewTarget> {
     use crate::agent::app_server::ReviewTarget;
@@ -5866,75 +5979,18 @@ mod visual_tests {
     }
 
     #[test]
-    fn codex_jobs_open_next_to_agent_identity() -> Result<()> {
-        let ctx = UiContext::default();
+    fn agent_waits_for_saved_settings_before_showing_controls() -> Result<()> {
+        let ctx = egui::Context::default();
         visual::theme(&ctx, Role::Agent);
         let mut app = App::new(Role::Agent, PathBuf::new());
+        assert!(app.page == Page::Chats);
         app.identity = Some(Identity::generate(Role::Agent, "poyraz", "Poyraz")?);
-        let draw = |app: &mut App, events| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(egui::Rect::from_min_size(
-                        egui::Pos2::ZERO,
-                        egui::vec2(720., 505.),
-                    )),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| {
-                    app.navigation(ctx);
-                    app.workspace(ctx);
-                },
-            )
-        };
-        let initial = draw(&mut app, vec![]);
-        let label_positions = |frame: &egui::FullOutput| {
-            frame
-                .shapes
-                .iter()
-                .filter_map(|shape| match &shape.shape {
-                    egui::Shape::Text(text) if text.galley.job.text == "Codex görevleri" => {
-                        Some(shape.shape.visual_bounding_rect().center())
-                    }
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-        };
-        let opener = label_positions(&initial)[0];
-        for pressed in [true, false] {
-            draw(
-                &mut app,
-                vec![
-                    egui::Event::PointerMoved(opener),
-                    egui::Event::PointerButton {
-                        pos: opener,
-                        button: egui::PointerButton::Primary,
-                        pressed,
-                        modifiers: egui::Modifiers::NONE,
-                    },
-                ],
-            );
-        }
-        let open = draw(&mut app, vec![]);
-        let positions = label_positions(&open);
-        assert_eq!(positions.len(), 2);
-        assert!(
-            positions
-                .iter()
-                .any(|pos| pos.x > opener.x + 190. && pos.y <= opener.y)
-        );
-        let closed = draw(
-            &mut app,
-            vec![egui::Event::Key {
-                key: egui::Key::Escape,
-                physical_key: None,
-                pressed: true,
-                repeat: false,
-                modifiers: egui::Modifiers::NONE,
-            }],
-        );
-        assert_eq!(label_positions(&closed).len(), 1);
-        assert!(app.workspace_jobs_opener.is_none());
+        let frame = ctx.run(egui::RawInput::default(), |ctx| {
+            egui::CentralPanel::default().show(ctx, |ui| app.agent(ui));
+        });
+        assert!(frame.shapes.iter().any(|shape| matches!(&shape.shape,
+            egui::Shape::Text(text) if text.galley.job.text.contains("Kayıtlı ayarlar yükleniyor"))));
+        assert!(!app.settings_dirty);
         Ok(())
     }
 
@@ -5944,7 +6000,7 @@ mod visual_tests {
             (Page::Chats, "İlk sohbetini başlat", "Kişi ekle"),
             (Page::Archive, "Arşiv boş", "Sohbetlere dön"),
             (Page::Contacts, "Kişi kartım", "İçe aktar"),
-            (Page::Host, "Ağ durumu", "Bu cihazı host yap"),
+            (Page::Host, "Ağ durumu", "Bu cihazda ağ başlat"),
             (Page::Settings, "Sohbet arka planı", "Varsayılana dön"),
             (Page::Profile, "Profilim", "Görünen adı düzenle"),
         ];

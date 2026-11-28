@@ -102,6 +102,8 @@ pub struct TaskTools {
     desktop_delivery: Mutex<Option<DesktopDelivery>>,
     #[cfg(any(windows, target_os = "linux"))]
     desktop_delivered: AtomicBool,
+    #[cfg(windows)]
+    revealed_desktop_captured: AtomicBool,
     #[cfg(any(windows, target_os = "linux"))]
     pub(super) desktop_file: Mutex<Option<String>>,
 }
@@ -133,6 +135,8 @@ impl TaskTools {
             desktop_delivery: Mutex::new(None),
             #[cfg(any(windows, target_os = "linux"))]
             desktop_delivered: AtomicBool::new(false),
+            #[cfg(windows)]
+            revealed_desktop_captured: AtomicBool::new(false),
             #[cfg(any(windows, target_os = "linux"))]
             desktop_file: Mutex::new(None),
         }
@@ -147,6 +151,17 @@ impl TaskTools {
     #[cfg(any(windows, target_os = "linux"))]
     pub fn desktop_delivered(&self) -> bool {
         self.desktop_delivered.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub fn revealed_desktop_captured(&self) -> bool {
+        self.revealed_desktop_captured.load(Ordering::Acquire)
+    }
+
+    #[cfg(windows)]
+    pub(super) fn record_revealed_desktop_capture(&self) {
+        self.revealed_desktop_captured
+            .store(true, Ordering::Release);
     }
 
     #[cfg(any(windows, target_os = "linux"))]
