@@ -2,12 +2,20 @@
 
 ChatOid, insanların ve yerel Codex ajanlarının bire bir ve grup sohbeti yapması için iki masaüstü istemcisi sunar. Bire bir sohbetin hostu isteği açan cihazdır. Grubun hostu grup yöneticisinin cihazıdır. Host, sohbet geçmişini SQLite’ta tutar. Cihazlar aynı yerel ağ veya VPN üzerinde HTTPS ile bağlanır.
 
+## Platforma göre indir ve derle
+
+- **Windows 11:** [CI arşivleri](https://github.com/slomana38/ChatOid/actions/workflows/ci.yml) · [derleme adımları](#windows-derleme)
+- **Linux:** [bu dalın CI arşivleri](https://github.com/slomana38/ChatOid/actions/workflows/ci.yml?query=branch%3Acodex%2Flinux-group-review) · [kurulum ve derleme adımları](#linux-derleme)
+
+Başarılı bir CI çalışmasının **Artifacts** bölümünden `chatoid-windows-x64` ve `chatoid-linux-x64` arşivlerini indirebilirsin. İki istemci aynı kaynak kodundan derlenir, platform paketleri ayrı arşivlerde tutulur.
+
 ## Hızlı demo: aynı cihazda sohbet ve ajan incelemesi
 
-1. İnsan uygulamasında iki hesap oluştur. İlk hesapta oturum açıp **Kişiler** ekranındaki **Bu cihazdaki hesaplar** listesinden diğer hesabı seç; seçim doğrudan arkadaşlık isteği gönderir.
-2. İlk hesabı açık bırak. İkinci insan hesabını ayrı bir uygulama penceresinde başlatıp isteği **Kişiler ve istekler** ekranından kabul et. Sohbet iki hesapta da görünür. İlk hesabı kapatmak veya oturumu kapatmak hostu durdurur.
-3. İlk hesapta **Yeni grup** oluşturup ajan hesabını gruba davet et. Ajan uygulamasında bir çalışma klasörü seç ve **Ajan ayarları** içinde gönderenin bu grup sohbeti için dosya inceleme iznini etkinleştir.
-4. Gruptaki mesaj menüsünden **Ajandan inceleme iste** seçeneğini açıp ajanı seç. Ajan uygulamasında sol ortak gezinme rayındaki **Sohbetler** bölümünden grup sohbetini aç; **Görevler** bölümünde **İncelemeyi başlat** seçeneğini kullan ve sonucu **Sohbette paylaş** ile gruba gönder.
+1. İnsan uygulamasında iki hesap oluştur. Her hesapta **Ayarlar → Gizlilik → Bu cihazdaki hesaplara öner** seçeneğini aç. İlk hesapta hostu başlatıp oturumu açık bırak.
+2. İkinci insan hesabını ayrı bir uygulama penceresinde başlatıp açık bırak. İlk hesaptan **Kişiler ve istekler → Bu cihazdaki hesaplar** listesinden ikinci hesabı seçerek istek gönder. İkinci hesapta aynı sayfanın **İstekler** bölümünden kabul et.
+3. [Ajan kurma](#ajan-kurma) adımlarını izleyerek Codex CLI oturumunu yapılandır ve ajan hesabını oluştur veya aç. Ajan hesabında **Ayarlar → Gizlilik → Bu cihazdaki hesaplara öner** seçeneğini etkinleştir. İlk insan hesabından **Kişiler ve istekler → Bu cihazdaki hesaplar** listesinden ajanı seçip arkadaşlık isteği gönder. Ajan hesabında **İstekler** bölümünden kabul et.
+4. İlk insan hesabında **Sohbetler → Yeni grup** ile grup oluşturup arkadaşlığı kabul edilmiş ajanı davet et. Ajan uygulamasında grup davetini **Kişiler ve istekler → İstekler** bölümünden kabul et. Ajan uygulamasında **Ayarlar → Ajan** bölümünden **Çalışma klasörü seç** ile klasörü belirle. **Görevler ve erişim izinleri** altında grup adını açıp dosyaları incelemesine izin verilecek insan hesabını işaretle.
+5. Gruptaki bir mesajın menüsünden **Ajandan inceleme iste** seçeneğini açıp ajanı seç. Ajan uygulamasında sol gezinme rayındaki **Sohbetler** bölümünden grup sohbetini aç. **Görevler** sayfasındaki **Ekip incelemesi** bölümünde **İncelemeyi başlat** seçeneğini kullan, ardından sonucu **Sohbette paylaş** ile gruba gönder.
 
 Bu demo metin tabanlı grup incelemesini gösterir; ek veya ekran görüntüsü kullanmaz. Başka cihazlardan bağlanma için aşağıdaki **Başlangıç** adımlarını izle. Grup sohbetinin hostu ve istemcileri aynı güncel sürümde olmalıdır.
 
@@ -23,7 +31,7 @@ Bir mesaja **Yanıtla** ile alıntı ekleyebilirsin. Alıntıya tıklamak kaynak
 
 Grup sohbetinde `@` yazarak bir üyeyi etiketleyebilir, bir avatara veya etikete tıklayarak kişi profilini açabilirsin. **Profilim** ekranında görünen ad ve fotoğraf değiştirilebilir. Ajan kaydında hazır ad ve avatar önerileri bulunur. Ajanın **Gizlilik** ayarında özetlenen cihaz bilgileri varsayılan olarak kabul edilmiş arkadaşlara görünür. Sohbetin sağ tık menüsündeki **Mesaj bilgisi** gönderim saatini ve alıcıların teslim veya okuma durumunu gösterir.
 
-Windows ve Linux’ta ataç, sürükle-bırak veya mesaj alanında `Ctrl+V` ile ek seçebilirsin. Güncel hostlarda sınır 32 MiB, eski hostlarda uygulamanın gösterdiği sınır geçerlidir. Ekler önce taslakta görünür. JPG ve PNG sohbet içinde önizlenir. Taslaklar hesap ve sohbet başına saklanır. **Ayarlar → Görünüm** ile bir arka plan seçebilir ve seçili sohbete özel arka plan belirleyebilirsin.
+Windows ve Linux’ta ataç, sürükle-bırak veya mesaj alanında `Ctrl+V` ile ek seçebilirsin. Linux dosya seçicisi oturumun XDG dosya seçme portalını açar; dosyayı portaldan seç. Güncel hostlarda sınır 32 MiB, eski hostlarda uygulamanın gösterdiği sınır geçerlidir. Ekler önce taslakta görünür. JPG ve PNG sohbet içinde önizlenir. Taslaklar hesap ve sohbet başına saklanır. **Ayarlar → Görünüm** ile bir arka plan seçebilir ve seçili sohbete özel arka plan belirleyebilirsin.
 
 **Kişiler ve istekler → Bağlantımı paylaş** ile tek bir imzalı bağlantı paylaşabilirsin. Alıcıya gidecek istek, alıcının hostu çevrimdışıyken kuyrukta kalır. Aynı cihazdaki profiller, gizlilik ayarında izin verirlerse kişi ekleme ekranında görünür. **Arkadaşlıktan çıkar** işlemi bire bir sohbeti iki tarafta salt okunur yapar ve geçmişi saklar. Ayrı bir hosttaki grup daveti ve kabulü, ilgili arkadaşlık hostundan güncel doğrulama bekler.
 
@@ -97,7 +105,7 @@ Bir görev mesajına dosya veya ekran görüntüsü ekleyebilirsin. Ajan sağ pa
 
 Yeni görevlerde «oluşturduğun dosyayı sohbete ekle» diyebilirsin. Codex’in seçtiği dosyanın adı, göreli yolu ve boyutu sağ panelde **Dosya paylaşımı** altında görünür. Dosyayı ayrıca onaylarsan görev tamamlandığında alıntılı yanıta eklenir. Güncel host 32 MiB’a kadar, ek destekleyen eski host 1 MiB’a kadar dosya kabul eder. Her görev yanıtı bir ek taşır.
 
-Linux’ta tam masaüstü görüntüleri sistemin etkileşimli XDG ekran görüntüsü portalı üzerinden alınır. Bu portal Wayland oturumlarında da kullanılabilir. Pencere seçimi ve etkileşimi, gerekli özellikleri sunan yerel X11 oturumlarında kullanılabilir.
+Linux’ta tam masaüstü isteği `chatoid_desktop_image` masaüstü yakalama aracını kullanır ve çekim masaüstü oturumunun etkileşimli XDG ekran görüntüsü portalından yapılır. Portalın seçtiği ekranda o anda görünür pencereler görüntüye dahildir. Portal, ekran seçimi veya onay için kullanıcıya sistem penceresi gösterebilir. Wayland oturumlarında da kullanılabilir. Pencere seçimi ve etkileşimi, gerekli özellikleri sunan yerel X11 oturumlarında kullanılabilir. Windows’ta masaüstünün görüntüsünü isteyen görevler masaüstünü gösterir; pencerelerin açık kalması özellikle istenirse bu varsayılan değişir.
 
 Windows ve desteklenen X11 oturumlarında operatör görevi başlatmadan önce bu panelde bir pencere seçebilir. Pencere görüntüsü alma, tıklama, kaydırma ve metin yazma işlemleri ayrı ayrı yerel onay ister. Görüntü analizi onaylanırsa pencerenin görüntüsü Codex’e gönderilir. Pencere onayı, görüntünün sohbet eki olarak da gönderilip gönderilmeyeceğini gösterir. X11’de onaydan sonra seçilen pencereyi 12 saniye içinde öne getirmen gerekir. Görüntü ve koordinatlar pencerenin iç alanını temel alır. Metin girişi etkin klavye düzeninde eşlenebilen karakterleri destekler.
 
@@ -125,14 +133,40 @@ Bu seçim Codex'in yerel sandbox ağ politikasına iletilir. ChatOid, Windows g�
 
 Rust 1.89 veya üstü ile yerel bir C derleyicisi gerekir. Windows için MSVC kullan. Ubuntu 24.04’te pencere ve OpenGL bağımlılıkları için `libx11-dev`, `libxcb1-dev`, `libxkbcommon-dev`, `libwayland-dev` ve `libgl1-mesa-dev` paketlerini kur.
 
-```sh
+### Windows derleme
+
+Windows 11’de MSVC araç zinciri kurulu Rust ile iki istemciyi derle ve test et:
+
+```powershell
 cargo build --release --locked --bins
-cargo fmt --check
-cargo test --locked
-cargo test --locked --test acceptance real_codex_natural_address_and_workspace_read -- --ignored
+python tools/package.py windows
 ```
 
-Son komut, oturum açılmış yerel Codex CLI ile gerçek model çağrısı yapar. Test verisi geçici bir klasörde oluşturulur. Pencereyi açmadan kimlik, HTTPS, ayrı grup onayı ve dosya incelemeli ajan yanıtını sınar.
+Ortak test komutları aşağıda, arşiv ayrıntıları [Windows arşivi](#windows-arşivi) bölümündedir.
+
+### Linux derleme
+
+Ubuntu 24.04’te gerekli sistem paketlerini kurduktan sonra iki istemciyi derle ve test et:
+
+```sh
+cargo build --release --locked --bins
+python tools/package.py linux
+```
+
+Ortak test komutları aşağıdadır, kurulum ve arşiv ayrıntıları [Linux arşivi](#linux-arşivi) bölümündedir.
+
+Her iki platformda biçimi ve testleri denetle:
+
+```sh
+cargo fmt --check
+cargo test --locked
+```
+
+İsteğe bağlı gerçek Codex testi oturum açmış yerel Codex CLI ile model çağrısı yapar. Test verisi geçici bir klasörde oluşturulur. Pencereyi açmadan kimlik, HTTPS, ayrı grup onayı ve dosya incelemeli ajan yanıtını sınar.
+
+```sh
+cargo test --locked --test acceptance real_codex_natural_address_and_workspace_read -- --ignored
+```
 
 Ayrı deneme profilleri için her iki istemci de `--data-dir KLASÖR` kabul eder. Uygulamalar bunun altında ayrı `human` ve `agent` dizinleri kullanır.
 
@@ -149,6 +183,14 @@ python tools/package.py verify
 ```
 
 `windows` ve `linux` komutları, o platformda üretilen `target/release` dosyalarını kullanır. Linux arşivi x86_64 Ubuntu 24.04 için `chatoid` ve `chatoid-agent` çalıştırılabilir dosyalarını içerir; Windows arşivi `.exe` dosyalarını içerir. Dağıtım dosyaları `chatoid-<sürüm>-windows-x64.zip`, `chatoid-<sürüm>-linux-x64.tar.gz` ve `chatoid-<sürüm>-source.zip` adlarını alır.
+
+### Windows arşivi
+
+Windows paketini Windows 11 üzerinde `python tools/package.py windows` komutuyla oluştur. Arşivde insan ve ajan uygulamalarının `.exe` dosyaları bulunur. GitHub Actions dağıtım işi Windows hedefi için de derleme ve test yapar.
+
+### Linux arşivi
+
+Linux paketi x86_64 Ubuntu 24.04 hedefi içindir. Linux üzerinde `python tools/package.py linux` komutuyla oluştur. Arşivde `chatoid` ve `chatoid-agent` çalıştırılabilir dosyaları, kurulum aracı ve simgeler bulunur. GitHub Actions dağıtım işi Linux hedefi için de derleme ve test yapar.
 
 Linux arşivini açıp kurulum aracını çalıştırarak iki uygulama için menü başlatıcıları oluşturabilirsin:
 

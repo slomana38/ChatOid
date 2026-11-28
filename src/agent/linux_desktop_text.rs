@@ -158,6 +158,7 @@ mod tests {
 
         tools.configure_desktop(
             DesktopRequest {
+                full_desktop: true,
                 text_file: true,
                 image_before_text: true,
             },
@@ -179,6 +180,7 @@ mod tests {
         let mut tools = TaskTools::new(PathBuf::new(), 0, None);
         tools.configure_desktop(
             DesktopRequest {
+                full_desktop: true,
                 text_file: true,
                 image_before_text: true,
             },

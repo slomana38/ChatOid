@@ -14,8 +14,28 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-2022, ubuntu-24.04]
+        include:
+          - os: windows-2022
+            platform: windows
+          - os: ubuntu-24.04
+            platform: linux
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/quality
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Test Linux installer and desktop launchers
+        if: runner.os == 'Linux'
+        run: python -m unittest discover --start-directory tests --pattern 'test_linux_installer.py'
+      - name: Package and verify current platform
+        run: |
+          python tools/package.py ${{ matrix.platform }}
+          python tools/package.py manifest
+          python tools/package.py verify
+      - uses: actions/upload-artifact@v4
+        with:
+          name: chatoid-${{ matrix.platform }}-x64
+          path: dist/*
+          if-no-files-found: error

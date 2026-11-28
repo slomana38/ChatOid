@@ -6,7 +6,7 @@ runs:
     - name: Install Linux window dependencies
       if: runner.os == 'Linux'
       shell: bash
-      run: sudo apt-get update && sudo apt-get install -y libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev
+      run: sudo apt-get update && sudo apt-get install -y libx11-dev libxcb1-dev libxkbcommon-dev libwayland-dev libgl1-mesa-dev desktop-file-utils libglib2.0-bin
     - name: Update stable Rust
       shell: bash
       run: rustup update stable

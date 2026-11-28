@@ -55,6 +55,12 @@ pub fn call(
     result: &mut TaskResult,
     cancelled: &AtomicBool,
 ) -> Result<Value> {
+    ensure!(
+        !tools.desktop_request.full_desktop
+            || params["tool"] != "chatoid_window_image"
+            || params["arguments"]["share_in_chat"].as_bool() != Some(true),
+        "Tam masaüstü görüntüsünü göndermek için chatoid_desktop_image kullan"
+    );
     if params["tool"] != "chatoid_desktop_image" {
         return window::call(tools, params, result, cancelled);
     }
@@ -348,6 +354,36 @@ mod tests {
     }
 
     #[test]
+    fn window_image_cannot_replace_requested_full_desktop_attachment() -> Result<()> {
+        use super::super::task_tools::DesktopRequest;
+
+        let mut tools = TaskTools::new(PathBuf::new(), 0, None);
+        tools.configure_desktop(
+            DesktopRequest {
+                full_desktop: true,
+                ..Default::default()
+            },
+            false,
+        );
+        tools.allow_requested_desktop_capture();
+        let mut result = TaskResult::default();
+        let cancelled = AtomicBool::new(false);
+
+        let error = call(
+            &tools,
+            &json!({"tool":"chatoid_window_image","arguments":{"share_in_chat":true}}),
+            &mut result,
+            &cancelled,
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("chatoid_desktop_image"));
+        assert!(result.screenshot.is_none());
+        assert!(tools.pending().is_none());
+        assert!(tools.requested_desktop_capture_allowed());
+        Ok(())
+    }
+
+    #[test]
     fn explicitly_requested_capture_uses_fake_portal_and_attaches_image() -> Result<()> {
         let tools = TaskTools::new(PathBuf::new(), 0, None);
         tools.allow_requested_desktop_capture();
@@ -384,6 +420,7 @@ mod tests {
         let mut tools = TaskTools::new(PathBuf::new(), 0, None);
         tools.configure_desktop(
             DesktopRequest {
+                full_desktop: true,
                 text_file: true,
                 image_before_text: true,
             },

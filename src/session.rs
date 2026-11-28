@@ -5082,6 +5082,8 @@ fn desktop_request(text: &str) -> agent::task_tools::DesktopRequest {
     agent::task_tools::DesktopRequest {
         #[cfg(windows)]
         reveal,
+        #[cfg(target_os = "linux")]
+        full_desktop: capture,
         text_file,
         image_before_text,
     }
@@ -5326,6 +5328,174 @@ mod tests {
                 .last(room)
                 .is_some_and(|message| message.seq > seq)
         })?;
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn group_review_reads_workspace_and_waits_for_share_on_linux() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+
+        let temp = tempfile::tempdir()?;
+        let human = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let assistant = Identity::generate(Role::Agent, "poyraz", "Poyraz")?;
+        let host = transport::start(&temp.path().join("host"), "127.0.0.1:0".parse()?, &human)?;
+        let mut owner = Connection::new(host.address.clone())?;
+        let mut guest = Connection::new(host.address.clone())?;
+        let room = Uuid::new_v4();
+        let _: Uuid = owner.call(
+            &human,
+            Action::Group {
+                id: room,
+                name: "Ekip".into(),
+            },
+        )?;
+
+        let mut accept = |ticket: Ticket| -> Result<Request> {
+            let request: Request = guest.call(
+                &assistant,
+                Action::Redeem {
+                    id: ticket.id,
+                    code: ticket.code,
+                    grant: ticket.grant,
+                },
+            )?;
+            guest.call(
+                &assistant,
+                Action::Decide {
+                    decision: Decision::issue(&assistant, request.terms.data, true, None)?,
+                },
+            )
+        };
+        let (_, invite) = owner.offer(&human, assistant.card.clone(), None)?;
+        let friendship = accept(invite)?.friendship().context("Missing friendship")?;
+        let (_, invite) = owner.offer(&human, assistant.card.clone(), Some((room, friendship)))?;
+        accept(invite)?;
+
+        let workspace = temp.path().join("İnceleme klasörü");
+        fs::create_dir(&workspace)?;
+        fs::write(workspace.join("notlar.txt"), "Çalışma alanı doğrulandı.")?;
+        let codex = temp.path().join("codex-fixture");
+        fs::write(
+            &codex,
+            r#"#!/bin/sh
+set -eu
+case " $* " in *" --sandbox read-only "*) ;; *) exit 1 ;; esac
+prompt=$(cat)
+case "$prompt" in
+    *'"workspace_results"'*'Çalışma alanı doğrulandı.'*)
+        result='{"kind":"reply","text":"İnceleme tamamlandı.","paths":[]}' ;;
+    *'"workspace_permission":true'*)
+        result='{"kind":"inspect","text":"","paths":["notlar.txt"]}' ;;
+    *) exit 1 ;;
+esac
+result=$(printf '%s' "$result" | sed 's/"/\\"/g')
+printf '{"type":"item.completed","item":{"type":"agent_message","text":"%s"}}\n' "$result"
+printf '{"type":"turn.completed"}\n'
+"#,
+        )?;
+        fs::set_permissions(&codex, fs::Permissions::from_mode(0o700))?;
+
+        let session = Session::new(temp.path().join("agent"), assistant.clone(), None)?;
+        let selection = Selection {
+            host: host.address.pin.clone(),
+            room,
+        };
+        session
+            .send
+            .send(Command::Import(pack("host", &host.address)?))?;
+        let mut send = |text: &str, reply, mode| -> Result<Message> {
+            owner.call(
+                &human,
+                Action::Send {
+                    draft: Draft {
+                        id: Uuid::new_v4(),
+                        room,
+                        text: text.into(),
+                        reply,
+                        mode,
+                        invitation: None,
+                        attachment: None,
+                    },
+                },
+            )
+        };
+        let source = send("Notları incele", None, None)?;
+        let request = send(
+            "@poyraz · İnceleme isteği",
+            Some(source.seq),
+            Some(MessageMode::GroupReview {
+                agent: assistant.id().into(),
+            }),
+        )?;
+        let view = wait(&session, |view| {
+            view.local
+                .hosts
+                .get(&selection.host)
+                .is_some_and(|link| link.messages.contains_key(&request.seq))
+        })?;
+        assert!(
+            view.local
+                .group_review(&selection, request.seq, assistant.id())
+                .is_none()
+        );
+        session.send.send(Command::Settings(Settings {
+            codex: codex.to_string_lossy().into_owned(),
+            workspace: workspace.to_string_lossy().into_owned(),
+            permits: vec![agent::FilePermit {
+                actor: human.id().into(),
+                host: selection.host.clone(),
+                room,
+            }],
+            ..Settings::default()
+        }))?;
+        wait(&session, |view| {
+            view.local
+                .group_review(&selection, request.seq, assistant.id())
+                .is_some()
+        })?;
+        session.send.send(Command::DecideGroupReview(
+            selection.clone(),
+            request.seq,
+            true,
+        ))?;
+
+        let key = format!("message/{}/{}", selection.host, request.seq);
+        let completed = wait(&session, |view| view.local.group_reviews.contains_key(&key))?;
+        assert_eq!(completed.local.group_reviews[&key], "İnceleme tamamlandı.");
+        let mut sync_review = || -> Result<Sync> {
+            owner.call(
+                &human,
+                Action::Sync {
+                    after: request.seq,
+                    grants: vec![],
+                    read: BTreeMap::new(),
+                    avatar: None,
+                },
+            )
+        };
+        let before_share = sync_review()?;
+        assert!(before_share.messages.is_empty());
+
+        session
+            .send
+            .send(Command::ShareGroupReview(selection.clone(), request.seq))?;
+        wait(&session, |view| {
+            view.local.group_review_finished(&selection, request.seq)
+                && view.local.hosts[&selection.host]
+                    .last(room)
+                    .is_some_and(|message| message.seq > request.seq)
+        })?;
+        let after_share = sync_review()?;
+        assert_eq!(after_share.messages.len(), 1);
+        let result = &after_share.messages[0];
+        assert_eq!(
+            result.reply.as_ref().map(|quote| quote.id),
+            Some(request.seq)
+        );
+        assert_eq!(result.text, "İnceleme tamamlandı.");
+        assert_eq!(result.author.data.key, assistant.id());
+        assert!(result.attachment.is_none());
         Ok(())
     }
 

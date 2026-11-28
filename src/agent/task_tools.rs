@@ -71,6 +71,8 @@ type WindowChoice = Option<super::window_tools::Target>;
 pub struct DesktopRequest {
     #[cfg(windows)]
     pub reveal: bool,
+    #[cfg(target_os = "linux")]
+    pub full_desktop: bool,
     pub text_file: bool,
     pub image_before_text: bool,
 }

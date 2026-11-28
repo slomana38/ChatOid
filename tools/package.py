@@ -34,7 +34,8 @@ def source_files():
         ROOT / name
         for name in (*DOCS, "Cargo.toml", "Cargo.lock", "build.rs", ".gitignore", ".gitattributes", "tools/package.py",
                      "tools/install-linux.py", "tests/test_linux_installer.py", "assets/icons/chatoid.svg",
-                     "assets/icons/chatoid-agent.svg", ".github/workflows/release.yml")
+                     "assets/icons/chatoid-agent.svg", ".github/actions/quality/action.yml",
+                     ".github/workflows/ci.yml", ".github/workflows/release.yml")
     ]
 
 
