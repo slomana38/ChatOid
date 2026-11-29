@@ -1,0 +1,99 @@
+name: Build Windows release downloads
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing draft release tag, for example v0.1.2
+        required: true
+        type: string
+      target:
+        description: Full commit SHA associated with that draft
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: windows-release-${{ inputs.tag }}
+  cancel-in-progress: false
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.target }}
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Check draft and source
+        id: draft
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+$' -or $env:TARGET_SHA -notmatch '^[0-9a-f]{40}$') {
+            throw 'Provide a version tag and a full commit SHA.'
+          }
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0 -or "v$version" -cne $env:RELEASE_TAG -or (git rev-parse HEAD) -cne $env:TARGET_SHA) {
+            throw 'The checked-out source must match the release inputs.'
+          }
+          $all = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases" --jq '.[] | @json'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not list GitHub releases.' }
+          $drafts = @($all | ForEach-Object { $_ | ConvertFrom-Json } | Where-Object {
+            $_.draft -and $_.tag_name -ceq $env:RELEASE_TAG -and $_.target_commitish -ceq $env:TARGET_SHA
+          })
+          if ($drafts.Count -ne 1) { throw 'Expected one matching draft release.' }
+          "id=$($drafts[0].id)" >> $env:GITHUB_OUTPUT
+      - name: Build and verify Windows packages
+        run: |
+          $commands = @('windows-setup', 'windows', 'manifest', 'verify')
+          rustup update stable
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo +stable build --release --locked --bins
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          foreach ($command in $commands) {
+            python tools/package.py $command
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+      - name: Attach and verify downloads
+        env:
+          RELEASE_TAG: ${{ inputs.tag }}
+          TARGET_SHA: ${{ inputs.target }}
+          RELEASE_ID: ${{ steps.draft.outputs.id }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{ Authorization = "Bearer $env:GH_TOKEN"; Accept = 'application/vnd.github+json' }
+          $release = Invoke-RestMethod -Headers $headers "https://api.github.com/repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID"
+          if (!$release.draft -or $release.tag_name -cne $env:RELEASE_TAG -or $release.target_commitish -cne $env:TARGET_SHA) {
+            throw 'The matching draft release is no longer available.'
+          }
+          $stem = 'chatoid-' + $env:RELEASE_TAG.Substring(1)
+          $packages = [ordered]@{
+            "$stem-windows-x64-setup.exe" = 'application/octet-stream'
+            "$stem-windows-x64.zip" = 'application/zip'
+            "$stem-sha256.txt" = 'text/plain'
+          }
+          foreach ($name in $packages.Keys) {
+            $file = Get-Item -LiteralPath "dist/$name"
+            $digest = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
+            $asset = $release.assets | Where-Object Name -CEQ $name
+            if (!$asset) {
+              $upload = "https://uploads.github.com/repos/$env:GITHUB_REPOSITORY/releases/$env:RELEASE_ID/assets?name=" + [Uri]::EscapeDataString($name)
+              $asset = Invoke-RestMethod -Method Post -Uri $upload -Headers $headers -ContentType $packages[$name] -InFile $file.FullName
+            }
+            if ($asset.name -cne $name -or $asset.state -cne 'uploaded' -or $asset.size -ne $file.Length -or $asset.digest -cne $digest) {
+              throw "Release asset does not match the verified package: $name"
+            }
+            Write-Host "Verified $name"
+          }
