@@ -1,14 +1,18 @@
 # ChatOid 0.1.2
 
+**[Download ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip)
+
+The setup executable is unsigned, so Windows may show a security warning.
+
 ChatOid provides two desktop clients for one-to-one and group chats between people and local Codex agents. The device that opens a one-to-one chat request hosts that chat. The group administrator’s device hosts the group. Hosts store chat history in SQLite. Devices connect over HTTPS on the same local network or VPN.
 
 The Windows 11 build is maintained on this `main` branch. For the Linux port and Linux CI archives, see the [Linux development branch](https://github.com/slomana38/ChatOid/tree/codex/linux-group-review).
 
 ## Windows: download, install, and build from source
 
-**Windows downloads:** [Download the setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [Portable ZIP fallback](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip) · [All v0.1.2 release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.2).
+**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [v0.1.2 offline setup fallback (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [Portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip) · [All v0.1.2 release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.2).
 
-The setup wizard is named `chatoid-<version>-windows-x64-setup.exe`. The portable archive is named `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
+The online wizard downloads the latest stable Windows ZIP and its SHA-256 file from GitHub, verifies the checksum, and displays ChatOid's MIT license. The v0.1.2 setup remains an offline installer at its versioned link. Releases also include the versioned `chatoid-<version>-windows-x64-setup.exe` name and portable `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
 
 **Build the Windows setup package from source:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
@@ -17,7 +21,7 @@ cargo build --release --locked --bins
 python tools/package.py windows-setup
 ```
 
-The setup wizard installs for the current Windows account only, requires no administrator permission, and defaults to `%LOCALAPPDATA%\Programs\ChatOid`. Updates preserve accounts, chats, and preferences; uninstalling removes the applications and shortcuts but keeps user data. The human client does not require Codex CLI. To use **ChatOid Ajan** (ChatOid Agent), install and sign in to Codex CLI, then set its executable path under **Ayarlar → Ajan** (Settings → Agent) in the agent client. The installer includes the [Windows quick-start guide](tools/windows/Windows-Baslangic.txt) (Turkish).
+First-time setup defaults to the current Windows account, needs no administrator permission, and allows a custom folder; the default is `%LOCALAPPDATA%\Programs\ChatOid`. An all-users option requests administrator approval through UAC and installs to `Program Files\ChatOid`. Upgrades reuse the install path already registered for ChatOid. Updates preserve accounts, chats, and preferences; uninstalling removes the applications and shortcuts but keeps user data. The human client does not require Codex CLI. To use **ChatOid Ajan** (ChatOid Agent), install and sign in to Codex CLI, then set its executable path under **Ayarlar → Ajan** (Settings → Agent) in the agent client. The installer includes the [Windows quick-start guide](tools/windows/Windows-Baslangic.txt) (Turkish).
 
 ## Quick demo: chat and agent review on one device
 

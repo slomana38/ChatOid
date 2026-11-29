@@ -1,14 +1,18 @@
 ﻿using System;
 using System.Collections.Generic;
+using System.ComponentModel;
 using System.Diagnostics;
 using System.Drawing;
 using System.IO;
 using System.IO.Compression;
+using System.Linq;
 using System.Reflection;
+using System.Security.Principal;
+using System.Threading;
 using System.Windows.Forms;
 using Microsoft.Win32;
 
-static class Setup
+static partial class Setup
 {
     const string RegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatOid";
     const string Human = "chatoid.exe";
@@ -16,10 +20,98 @@ static class Setup
     const string Uninstaller = "ChatOid-Uninstall.exe";
     const string Guide = "Windows-Baslangic.txt";
     static readonly string[] Files = { Human, Agent, Uninstaller, Guide, "LICENSE" };
-    static readonly string Destination = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ChatOid");
-    static readonly string StartMenu = Path.Combine(
-        Environment.GetFolderPath(Environment.SpecialFolder.Programs), "ChatOid");
+
+    static string DefaultDirectory(bool machine)
+    {
+        return machine
+            ? Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "ChatOid")
+            : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "Programs", "ChatOid");
+    }
+
+    static RegistryKey RegistryFor(bool machine)
+    {
+        return machine ? Registry.LocalMachine : Registry.CurrentUser;
+    }
+
+    static string InstalledDirectory(bool machine)
+    {
+        using (var key = RegistryFor(machine).OpenSubKey(RegistryPath))
+            return key == null ? null : key.GetValue("InstallLocation") as string;
+    }
+
+    static string StartMenu(bool machine)
+    {
+        return Path.Combine(Environment.GetFolderPath(machine ? Environment.SpecialFolder.CommonPrograms :
+            Environment.SpecialFolder.Programs), "ChatOid");
+    }
+
+    static string Desktop(bool machine)
+    {
+        return Environment.GetFolderPath(machine ? Environment.SpecialFolder.CommonDesktopDirectory :
+            Environment.SpecialFolder.DesktopDirectory);
+    }
+
+    static bool Administrator()
+    {
+        using (var identity = WindowsIdentity.GetCurrent())
+            return new WindowsPrincipal(identity).IsInRole(WindowsBuiltInRole.Administrator);
+    }
+
+    static bool SamePath(string left, string right)
+    {
+        return String.Equals(left, right, StringComparison.OrdinalIgnoreCase);
+    }
+
+    static string ValidateDirectory(string destination, bool machine)
+    {
+        if (String.IsNullOrWhiteSpace(destination) || !Path.IsPathRooted(destination))
+            throw new InvalidOperationException("Tam bir hedef klasör yolu seç.");
+        var full = Path.GetFullPath(destination.Trim()).TrimEnd(Path.DirectorySeparatorChar);
+        var root = Path.GetPathRoot(full + Path.DirectorySeparatorChar);
+        if (root == null || root.Length != 3 || full.Length <= root.Length ||
+            new DriveInfo(root).DriveType != DriveType.Fixed)
+            throw new InvalidOperationException("Bilgisayarındaki sabit bir sürücüde klasör seç.");
+        if (machine && !SamePath(full, DefaultDirectory(true)))
+            throw new InvalidOperationException("Tüm kullanıcılar için Program Files içindeki ChatOid klasörü kullanılır.");
+        var profiles = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "ChatOid");
+        if (!machine && (SamePath(full, profiles) || full.StartsWith(profiles + "\\", StringComparison.OrdinalIgnoreCase) ||
+            profiles.StartsWith(full + "\\", StringComparison.OrdinalIgnoreCase) || SamePath(full, DefaultDirectory(true))))
+            throw new InvalidOperationException("Uygulama dosyaları için profil klasörlerinden ayrı bir konum seç.");
+        for (var current = new DirectoryInfo(full); current != null; current = current.Parent)
+        {
+            if (current.Exists && (current.Attributes & FileAttributes.ReparsePoint) != 0)
+                throw new InvalidOperationException("Kurulum hedefi bir klasör bağlantısı içeriyor.");
+        }
+        return full;
+    }
+
+    static void EnsureClosed()
+    {
+        foreach (var name in new[] { "chatoid", "chatoid-agent" })
+        {
+            var processes = Process.GetProcessesByName(name);
+            bool running = processes.Length > 0;
+            foreach (var process in processes) process.Dispose();
+            if (running) throw new InvalidOperationException("Devam etmek için ChatOid ve ChatOid Ajan’ı kapat.");
+        }
+    }
+
+    static void Shortcut(string folder, string name, string destination, string file, bool remove)
+    {
+        var path = Path.Combine(folder, name);
+        if (remove && !File.Exists(path)) return;
+        Directory.CreateDirectory(folder);
+        dynamic shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
+        dynamic shortcut = shell.CreateShortcut(path);
+        if (remove)
+        {
+            if (SamePath((string)shortcut.TargetPath, Path.Combine(destination, file))) File.Delete(path);
+            return;
+        }
+        shortcut.TargetPath = Path.Combine(destination, file);
+        shortcut.WorkingDirectory = destination;
+        shortcut.Save();
+    }
 
     [STAThread]
     static int Main(string[] args)
@@ -29,72 +121,97 @@ static class Setup
         try
         {
 #if UNINSTALL
-            if (args.Length == 2 && args[0] == "--remove")
-            {
-                int parentId = int.Parse(args[1]);
-                try
-                {
-                    using (var parent = Process.GetProcessById(parentId))
-                        if (!parent.WaitForExit(10000))
-                            throw new InvalidOperationException("Kaldırma işlemi başlatılamadı.");
-                }
-                catch (ArgumentException) { }
-                EnsureClosed();
-                foreach (var name in Files)
-                    File.Delete(Path.Combine(Destination, name));
-                foreach (var name in new[] { "ChatOid.lnk", "ChatOid Ajan.lnk", "Başlangıç rehberi.lnk" })
-                    RemoveShortcut(StartMenu, name);
-                foreach (var name in new[] { "ChatOid.lnk", "ChatOid Ajan.lnk" })
-                    RemoveShortcut(Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory), name);
-                Registry.CurrentUser.DeleteSubKeyTree(RegistryPath, false);
-                MessageBox.Show("ChatOid kaldırıldı. Hesapların ve sohbetlerin saklandı.", "ChatOid",
-                    MessageBoxButtons.OK, MessageBoxIcon.Information);
-                return 0;
-            }
-            if (MessageBox.Show("ChatOid uygulamaları ve kısayolları kaldırılsın mı? Hesapların, sohbetlerin ve ayarların saklanacak.",
-                "ChatOid’i kaldır", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
-                return 0;
-            EnsureClosed();
-            var copy = Path.Combine(Path.GetTempPath(), "ChatOid-Uninstall-" + Guid.NewGuid() + ".exe");
-            File.Copy(Assembly.GetExecutingAssembly().Location, copy);
-            using (var self = Process.GetCurrentProcess()) Process.Start(copy, "--remove " + self.Id);
+            Uninstall(args);
 #else
-            if (args.Length == 2 && args[0] == "--extract")
+            if (args.Length == 2 && args[0] == "--verify-latest")
             {
-                InstallFiles(Path.GetFullPath(args[1]), true, true);
+                VerifyLatest(args[1]);
                 return 0;
             }
-            Application.Run(new Wizard());
+            var machine = args.Length == 2 && args[0] == "--all-users";
+            if (machine && !Administrator())
+                throw new InvalidOperationException("Tüm kullanıcılar için yönetici onayı gerekiyor.");
+            Application.Run(new Wizard(machine, machine ? args[1] : null));
 #endif
             return 0;
         }
         catch (Exception error)
         {
-            if (args.Length > 0 && args[0] == "--extract") return 1;
+            if (args.Length > 0 && args[0] == "--verify-latest") return 1;
             MessageBox.Show(error.Message, "ChatOid", MessageBoxButtons.OK, MessageBoxIcon.Error);
             return 1;
         }
     }
 
-    static void EnsureClosed()
+#if UNINSTALL
+    static void Uninstall(string[] args)
     {
-        foreach (var name in new[] { "chatoid", "chatoid-agent" })
+        if (args.Length == 3 && args[0] == "--remove")
         {
-            var processes = Process.GetProcessesByName(name);
-            bool currentSession = false;
-            using (var self = Process.GetCurrentProcess())
+            bool machine = args[1] == "machine";
+            var destination = ValidateDirectory(InstalledDirectory(machine), machine);
+            try
             {
-                foreach (var process in processes)
-                    using (process)
-                        currentSession |= process.SessionId == self.SessionId;
+                using (var parent = Process.GetProcessById(int.Parse(args[2])))
+                    if (!parent.WaitForExit(10000)) throw new InvalidOperationException("Kaldırıcı kapatılamadı.");
             }
-            if (currentSession)
-                throw new InvalidOperationException("Devam etmek için açık ChatOid ve ChatOid Ajan pencerelerini kapat.");
+            catch (ArgumentException) { }
+            EnsureClosed();
+            foreach (var name in Files)
+            {
+                var path = Path.Combine(destination, name);
+                if (File.Exists(path)) File.Delete(path);
+            }
+            Shortcut(StartMenu(machine), "ChatOid.lnk", destination, Human, true);
+            Shortcut(StartMenu(machine), "ChatOid Ajan.lnk", destination, Agent, true);
+            Shortcut(StartMenu(machine), "Başlangıç rehberi.lnk", destination, Guide, true);
+            Shortcut(Desktop(machine), "ChatOid.lnk", destination, Human, true);
+            Shortcut(Desktop(machine), "ChatOid Ajan.lnk", destination, Agent, true);
+            RegistryFor(machine).DeleteSubKeyTree(RegistryPath, false);
+            MessageBox.Show("ChatOid kaldırıldı. Hesapların, sohbetlerin ve ayarların saklandı.", "ChatOid",
+                MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
         }
+        var current = Path.GetDirectoryName(Application.ExecutablePath);
+        bool allUsers = SamePath(current, InstalledDirectory(true));
+        if (!allUsers && !SamePath(current, InstalledDirectory(false)))
+            throw new InvalidOperationException("Windows’ta Yüklü uygulamalar içinden ChatOid’i kaldır.");
+        if (allUsers && !Administrator())
+        {
+            Process.Start(new ProcessStartInfo(Application.ExecutablePath) { UseShellExecute = true, Verb = "runas" });
+            return;
+        }
+        if (MessageBox.Show("ChatOid uygulamaları kaldırılsın mı? Hesapların, sohbetlerin ve ayarların saklanacak.",
+            "ChatOid’i kaldır", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes)
+            return;
+        EnsureClosed();
+        // Use a protected copy when elevated so the package cannot be replaced from a user-writable temp folder.
+        var parentFolder = allUsers ? DefaultDirectory(true) : Path.GetTempPath();
+        var copy = Path.Combine(parentFolder, "ChatOid-Uninstall-" + Guid.NewGuid().ToString("N") + ".exe");
+        File.Copy(Assembly.GetExecutingAssembly().Location, copy);
+        using (var self = Process.GetCurrentProcess())
+            Process.Start(copy, "--remove " + (allUsers ? "machine " : "user ") + self.Id);
+    }
+#else
+    static void VerifyLatest(string path)
+    {
+        var destination = ValidateDirectory(path, false);
+        var release = OnlineRelease.Latest(CancellationToken.None).GetAwaiter().GetResult();
+        var download = DownloadPath();
+        try
+        {
+            using (var verified = release.Download(download, null, CancellationToken.None).GetAwaiter().GetResult())
+                InstallFiles(release, verified, destination, true, true);
+        }
+        finally { File.Delete(download); }
     }
 
-#if !UNINSTALL
-    static void InstallFiles(string destination, bool human, bool agent)
+    static string DownloadPath()
+    {
+        return Path.Combine(Path.GetTempPath(), "ChatOid-" + Guid.NewGuid().ToString("N") + ".zip");
+    }
+
+    static void InstallFiles(OnlineRelease release, Stream payload, string destination, bool human, bool agent)
     {
         Directory.CreateDirectory(destination);
         var stage = Path.Combine(destination, ".setup-" + Guid.NewGuid().ToString("N"));
@@ -104,17 +221,33 @@ static class Setup
         bool preserveBackups = false;
         try
         {
-            using (var payload = Assembly.GetExecutingAssembly().GetManifestResourceStream("ChatOid.Payload"))
-            using (var zip = new ZipArchive(payload, ZipArchiveMode.Read))
+            using (var archive = new ZipArchive(payload, ZipArchiveMode.Read, true))
             {
-                foreach (var name in Files)
+                var binaries = new List<string>();
+                if (human) binaries.Add(Human);
+                if (agent) binaries.Add(Agent);
+                binaries.Add("LICENSE");
+                long expanded = 0;
+                foreach (var name in binaries)
                 {
-                    if ((name == Human && !human) || (name == Agent && !agent)) continue;
-                    var entry = zip.GetEntry(name);
-                    if (entry == null) throw new InvalidDataException("Kurulum dosyası eksik: " + name);
-                    entry.ExtractToFile(Path.Combine(stage, name));
+                    var entryName = release.ArchiveFolder + "/" + name;
+                    var matches = archive.Entries.Where(e => e.FullName == entryName).ToList();
+                    if (matches.Count != 1 || matches[0].Length <= 0 || matches[0].Length > 160L * 1024 * 1024)
+                        throw new InvalidDataException("Paket dosyası eksik veya geçersiz: " + name);
+                    expanded += matches[0].Length;
                 }
+                if (new DriveInfo(Path.GetPathRoot(destination)).AvailableFreeSpace < expanded + 1024 * 1024)
+                    throw new IOException("Hedef sürücüde kurulum için yeterli boş alan yok.");
+                foreach (var name in binaries)
+                    archive.GetEntry(release.ArchiveFolder + "/" + name).ExtractToFile(Path.Combine(stage, name));
+                var installedLicense = File.ReadAllText(Path.Combine(stage, "LICENSE"));
+                if (installedLicense.Replace("\r\n", "\n").TrimEnd() != release.License.Replace("\r\n", "\n").TrimEnd())
+                    throw new InvalidDataException("Paket lisansı kabul edilen sürümle eşleşmiyor.");
             }
+            foreach (var name in new[] { Uninstaller, Guide })
+                using (var input = Assembly.GetExecutingAssembly().GetManifestResourceStream("ChatOid." + name))
+                using (var output = File.Create(Path.Combine(stage, name)))
+                    input.CopyTo(output);
 
             foreach (var name in Files)
             {
@@ -132,7 +265,6 @@ static class Setup
         }
         catch
         {
-            // Keep recovery files if antivirus or another process also blocks rollback.
             preserveBackups = true;
             foreach (var name in installed) File.Delete(Path.Combine(destination, name));
             foreach (var name in backups)
@@ -146,186 +278,34 @@ static class Setup
         }
     }
 
-    static void Shortcut(string folder, string name, string target)
-    {
-        Directory.CreateDirectory(folder);
-        var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic shortcut = ((dynamic)shell).CreateShortcut(Path.Combine(folder, name));
-        shortcut.TargetPath = Path.Combine(Destination, target);
-        shortcut.WorkingDirectory = Destination;
-        shortcut.Save();
-    }
-
-    static void Install(bool human, bool agent, bool desktop)
+    static void Install(OnlineRelease release, Stream archive, string destination, bool machine, bool human, bool agent, bool desktop)
     {
         EnsureClosed();
-        InstallFiles(Destination, human, agent);
-        if (File.Exists(Path.Combine(Destination, Human))) Shortcut(StartMenu, "ChatOid.lnk", Human);
-        if (File.Exists(Path.Combine(Destination, Agent))) Shortcut(StartMenu, "ChatOid Ajan.lnk", Agent);
-        Shortcut(StartMenu, "Başlangıç rehberi.lnk", Guide);
+        destination = ValidateDirectory(destination, machine);
+        var previous = InstalledDirectory(machine);
+        if (!String.IsNullOrEmpty(previous) && !SamePath(destination, previous))
+            throw new InvalidOperationException("Mevcut kurulumu güncellemek için kayıtlı klasörü kullan. Başka bir klasör için önce uygulamayı Windows’tan kaldır.");
+        if (SamePath(destination, InstalledDirectory(!machine)))
+            throw new InvalidOperationException("Bu klasör diğer kurulum kapsamına ait. Ayrı bir hedef seç.");
+        InstallFiles(release, archive, destination, human, agent);
+        if (File.Exists(Path.Combine(destination, Human))) Shortcut(StartMenu(machine), "ChatOid.lnk", destination, Human, false);
+        if (File.Exists(Path.Combine(destination, Agent))) Shortcut(StartMenu(machine), "ChatOid Ajan.lnk", destination, Agent, false);
+        Shortcut(StartMenu(machine), "Başlangıç rehberi.lnk", destination, Guide, false);
         if (desktop)
         {
-            var desktopPath = Environment.GetFolderPath(Environment.SpecialFolder.DesktopDirectory);
-            if (human) Shortcut(desktopPath, "ChatOid.lnk", Human);
-            if (agent) Shortcut(desktopPath, "ChatOid Ajan.lnk", Agent);
+            if (human) Shortcut(Desktop(machine), "ChatOid.lnk", destination, Human, false);
+            if (agent) Shortcut(Desktop(machine), "ChatOid Ajan.lnk", destination, Agent, false);
         }
-        using (var key = Registry.CurrentUser.CreateSubKey(RegistryPath))
+        using (var key = RegistryFor(machine).CreateSubKey(RegistryPath))
         {
-            var exe = Path.Combine(Destination, human ? Human : Agent);
             key.SetValue("DisplayName", "ChatOid");
-            key.SetValue("DisplayVersion", Assembly.GetExecutingAssembly().GetName().Version.ToString(3));
-            key.SetValue("DisplayIcon", exe);
-            key.SetValue("InstallLocation", Destination);
-            key.SetValue("UninstallString", "\"" + Path.Combine(Destination, Uninstaller) + "\"");
+            key.SetValue("DisplayVersion", release.Version);
+            key.SetValue("DisplayIcon", Path.Combine(destination, human ? Human : Agent));
+            key.SetValue("InstallLocation", destination);
+            key.SetValue("UninstallString", "\"" + Path.Combine(destination, Uninstaller) + "\"");
             key.SetValue("NoModify", 1, RegistryValueKind.DWord);
             key.SetValue("NoRepair", 1, RegistryValueKind.DWord);
         }
-    }
-
-    sealed class Wizard : Form
-    {
-        readonly Label step = new Label();
-        readonly Label title = new Label();
-        readonly Panel body = new Panel();
-        readonly Button back = new Button();
-        readonly Button next = new Button();
-        readonly CheckBox human = new CheckBox();
-        readonly CheckBox agent = new CheckBox();
-        readonly CheckBox desktop = new CheckBox();
-        readonly Color accent = Color.FromArgb(29, 103, 89);
-        int page;
-
-        public Wizard()
-        {
-            Text = "ChatOid Kurulum";
-            Font = new Font("Segoe UI", 10);
-            ClientSize = new Size(584, 416);
-            AutoScaleMode = AutoScaleMode.Dpi;
-            FormBorderStyle = FormBorderStyle.FixedDialog;
-            MaximizeBox = false;
-            StartPosition = FormStartPosition.CenterScreen;
-            BackColor = Color.FromArgb(246, 249, 248);
-            Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath);
-            var header = new Panel { BackColor = Color.FromArgb(19, 57, 51), Dock = DockStyle.Top, Height = 112 };
-            Controls.Add(header);
-            step.SetBounds(28, 20, 520, 23);
-            step.ForeColor = Color.FromArgb(181, 229, 216);
-            title.SetBounds(26, 48, 534, 48);
-            title.ForeColor = Color.White;
-            title.Font = new Font("Segoe UI Semibold", 24);
-            header.Controls.AddRange(new Control[] { step, title });
-            body.SetBounds(28, 130, 528, 223);
-            Controls.Add(body);
-            back.Text = "Geri";
-            back.SetBounds(326, 363, 104, 36);
-            back.Click += delegate { ShowPage(page - 1); };
-            next.SetBounds(442, 363, 114, 36);
-            next.BackColor = accent;
-            next.ForeColor = Color.White;
-            next.FlatStyle = FlatStyle.Flat;
-            next.Click += Advance;
-            Controls.AddRange(new Control[] { back, next });
-            AcceptButton = next;
-            human.Text = "ChatOid · İnsan hesabıyla sohbet et";
-            agent.Text = "ChatOid Ajan · Codex’e görev ver";
-            desktop.Text = "Masaüstü kısayolları oluştur";
-            human.Checked = agent.Checked = true;
-            human.CheckedChanged += delegate { next.Enabled = human.Checked || agent.Checked; };
-            agent.CheckedChanged += delegate { next.Enabled = human.Checked || agent.Checked; };
-            ShowPage(0);
-        }
-
-        void TextAt(string text, int y, int height)
-        {
-            var label = new Label { Text = text, ForeColor = Color.FromArgb(40, 58, 55) };
-            label.SetBounds(0, y, 525, height);
-            body.Controls.Add(label);
-        }
-
-        void AddCheck(CheckBox check, int y)
-        {
-            check.SetBounds(0, y, 525, 32);
-            body.Controls.Add(check);
-        }
-
-        void AddLink(string text, string file, int y)
-        {
-            var link = new LinkLabel { Text = text, AutoSize = true, LinkColor = accent };
-            link.Location = new Point(0, y);
-            link.LinkClicked += delegate { Process.Start(Path.Combine(Destination, file)); };
-            body.Controls.Add(link);
-        }
-
-        void ShowPage(int index)
-        {
-            page = index;
-            body.Controls.Clear();
-            step.Text = page == 3 ? "CHATOID   /   KURULUM TAMAMLANDI" :
-                "CHATOID   /   KURULUM   ·   " + (page + 1) + " / 3";
-            back.Visible = page > 0 && page < 3;
-            next.Enabled = true;
-            next.Text = page == 2 ? "Kur" : page == 3 ? "Bitir" : "İleri";
-            switch (page)
-            {
-                case 0:
-                    title.Text = "ChatOid’i kur";
-                    TextAt("Sohbetlerin ve ajan görevlerin için Windows uygulamalarını kur.", 10, 50);
-                    TextAt("Kurulum bu Windows hesabına yapılır. Güncelleme sırasında hesapların, sohbetlerin ve tercihlerin korunur.", 79, 72);
-                    break;
-                case 1:
-                    title.Text = "Uygulamaları seç";
-                    AddCheck(human, 5);
-                    AddCheck(agent, 45);
-                    AddCheck(desktop, 98);
-                    TextAt("Seçtiğin uygulamalar Başlat menüsüne eklenir. Önceden kurulu uygulamalar kullanılabilir kalır.", 149, 70);
-                    next.Enabled = human.Checked || agent.Checked;
-                    break;
-                case 2:
-                    title.Text = "Kuruluma hazır";
-                    TextAt("Kurulum klasörü\n" + Destination, 3, 57);
-                    TextAt("Kurulacak uygulamalar\n" + (human.Checked ? "ChatOid" : "") +
-                        (human.Checked && agent.Checked ? " ve " : "") + (agent.Checked ? "ChatOid Ajan" : ""), 64, 55);
-                    if (agent.Checked)
-                        TextAt("Ajan görevleri için Codex CLI gerekir. Kurulumdan sonra Başlangıç rehberinden bağlantı ve operatör adımlarını izle.", 128, 80);
-                    break;
-                default:
-                    title.Text = "Başlamaya hazırsın";
-                    TextAt("Uygulamaları Windows Başlat menüsünden açabilirsin.", 8, 46);
-                    AddLink("Windows başlangıç rehberini aç", Guide, 62);
-                    if (human.Checked) AddLink("ChatOid’i aç", Human, 100);
-                    if (agent.Checked) AddLink("ChatOid Ajan’ı aç", Agent, 138);
-                    break;
-            }
-        }
-
-        void Advance(object sender, EventArgs e)
-        {
-            if (page == 3) { Close(); return; }
-            if (page != 2) { ShowPage(page + 1); return; }
-            try
-            {
-                UseWaitCursor = true;
-                back.Enabled = next.Enabled = false;
-                Install(human.Checked, agent.Checked, desktop.Checked);
-                ShowPage(3);
-            }
-            catch (Exception error)
-            {
-                MessageBox.Show(this, error.Message, "Kurulum tamamlanamadı", MessageBoxButtons.OK, MessageBoxIcon.Error);
-                next.Enabled = true;
-            }
-            finally { UseWaitCursor = false; back.Enabled = true; }
-        }
-    }
-#else
-    static void RemoveShortcut(string folder, string name)
-    {
-        var path = Path.Combine(folder, name);
-        if (!File.Exists(path)) return;
-        var shell = Activator.CreateInstance(Type.GetTypeFromProgID("WScript.Shell"));
-        dynamic shortcut = ((dynamic)shell).CreateShortcut(path);
-        if (String.Equals(Path.GetDirectoryName((string)shortcut.TargetPath), Destination, StringComparison.OrdinalIgnoreCase))
-            File.Delete(path);
     }
 #endif
 }

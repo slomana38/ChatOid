@@ -4,10 +4,19 @@ ChatOid — Windows Başlangıç Rehberi
 Kurulum
 -------
 
-ChatOid-Setup.exe dosyasını çalıştır. Kurulum yalnızca mevcut Windows hesabına
-yapılır ve yönetici izni istemez. Varsayılan klasör:
+ChatOid-Setup.exe dosyasını çalıştır. Çevrimiçi sihirbaz GitHub'dan en güncel
+kararlı Windows ZIP dosyasını ve SHA-256 özetini indirip kuruluma başlamadan
+önce dosyanın özetini doğrular. Sihirbaz ChatOid'in kendi lisansını gösterir.
+
+İlk kurulumda varsayılan seçenek yalnızca mevcut Windows hesabına kurulumdur;
+yönetici izni istemez. Kurulum klasörünü değiştirebilirsin. Varsayılan klasör:
 
   %LOCALAPPDATA%\Programs\ChatOid
+
+İstersen “Tüm kullanıcılar” kurulumunu seçebilirsin. Bu seçenek UAC üzerinden
+yönetici izni ister ve uygulamayı Program Files\ChatOid klasörüne kurar.
+ChatOid zaten kayıtlı bir kurulum klasörüne sahipse yükseltme aynı klasörü
+kullanır.
 
 Kurulum sihirbazında ChatOid insan uygulamasını, ChatOid Ajan uygulamasını veya
 ikisini birden seçebilirsin. İstersen masaüstü kısayolları da oluştur.
@@ -33,8 +42,8 @@ et ve ayarları kaydet.
 Güncelleme ve kaldırma
 ---------------------
 
-Yeni sürümün kurulum dosyasını çalıştırarak ChatOid'i güncelle. Kurulum aynı
-kullanıcı profiline yapılır; hesaplar, sohbetler ve tercihler korunur.
+Kurulum sihirbazı güncel kararlı sürümü indirir. Yükseltme kayıtlı kurulum
+klasörünü kullanır; hesaplar, sohbetler ve tercihler korunur.
 
 Kaldırma, uygulama dosyalarını ve kısayolları siler. Hesapların, sohbetlerin ve
 ayarların kullanıcı profilinde saklanmaya devam eder.

@@ -18,6 +18,7 @@ STEM = f"chatoid-{VERSION}"
 NAMES = {
     "windows": f"{STEM}-windows-x64.zip",
     "windows-setup": f"{STEM}-windows-x64-setup.exe",
+    "windows-bootstrap": "ChatOid-Setup.exe",
     "linux": f"{STEM}-linux-x64.tar.gz",
     "source": f"{STEM}-source.zip",
 }
@@ -37,9 +38,11 @@ def source_files():
     return sorted(ROOT.glob("src/**/*.rs")) + sorted(ROOT.glob("tests/*.rs")) + [
         ROOT / name
         for name in (*DOCS, "Cargo.toml", "Cargo.lock", "build.rs", ".gitignore", ".gitattributes", "tools/package.py",
-                     "tools/windows/WindowsSetup.cs", "tools/windows/Windows-Baslangic.txt",
+                     "tools/windows/WindowsSetup.cs", "tools/windows/WindowsWizard.cs",
+                     "tools/windows/OnlineRelease.cs", "tools/windows/Windows-Baslangic.txt",
+                     "assets/icons/chatoid.ico",
                      "tools/install-linux.py", "tests/test_linux_installer.py", "assets/icons/chatoid.svg",
-                     "assets/icons/chatoid-agent.svg", ".github/workflows/release.yml")
+                     "assets/icons/chatoid-agent.svg", ".github/workflows/release.yml", ".github/workflows/windows-release.yml")
     ]
 
 
@@ -53,15 +56,12 @@ def check_binary(data, platform):
     raise ValueError(f"Unexpected architecture for {platform}")
 
 
-def windows_setup(out, binaries):
+def windows_setup(out):
     if os.name != "nt":
         raise ValueError("Build the Windows setup on Windows")
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
     if not compiler.is_file():
         raise FileNotFoundError("Windows .NET Framework 4.x C# compiler not found")
-    for name in BINARIES["windows"]:
-        check_binary((binaries / name).read_bytes(), "windows")
-
     with tempfile.TemporaryDirectory(prefix="chatoid-setup-") as temp:
         stage = Path(temp)
         metadata = stage / "AssemblyInfo.cs"
@@ -74,35 +74,34 @@ def windows_setup(out, binaries):
         )
         command = [
             str(compiler), "/nologo", "/target:winexe", "/platform:x64",
-            "/codepage:65001", "/optimize+",
+            "/codepage:65001", "/optimize+", f"/win32icon:{ROOT / 'assets/icons/chatoid.ico'}",
             "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
             "/reference:System.IO.Compression.dll",
             "/reference:System.IO.Compression.FileSystem.dll",
             "/reference:Microsoft.CSharp.dll",
+            "/reference:System.Net.Http.dll",
+            "/reference:System.Web.Extensions.dll",
         ]
         inputs = [str(ROOT / "tools/windows/WindowsSetup.cs"), str(metadata)]
         uninstaller = stage / "ChatOid-Uninstall.exe"
         subprocess.run([*command, "/define:UNINSTALL", f"/out:{uninstaller}", *inputs], check=True)
-        payload = stage / "payload.zip"
-        with ZipFile(payload, "w", ZIP_DEFLATED) as archive:
-            for name in BINARIES["windows"]:
-                archive.write(binaries / name, name)
-            archive.write(uninstaller, uninstaller.name)
-            archive.write(ROOT / "tools/windows/Windows-Baslangic.txt", "Windows-Baslangic.txt")
-            archive.write(ROOT / "LICENSE", "LICENSE")
         setup = stage / NAMES["windows-setup"]
-        subprocess.run(
-            [*command, f"/out:{setup}", f"/resource:{payload},ChatOid.Payload", *inputs],
-            check=True,
-        )
-        destination = out / setup.name
-        # Publish the artifact only after compilation succeeds.
-        destination.write_bytes(setup.read_bytes())
+        guide = ROOT / "tools/windows/Windows-Baslangic.txt"
+        subprocess.run([
+            *command, f"/out:{setup}",
+            f"/resource:{uninstaller},ChatOid.ChatOid-Uninstall.exe",
+            f"/resource:{guide},ChatOid.Windows-Baslangic.txt",
+            *inputs, str(ROOT / "tools/windows/OnlineRelease.cs"),
+            str(ROOT / "tools/windows/WindowsWizard.cs"),
+        ], check=True)
+        executable = setup.read_bytes()
+        for key in ("windows-setup", "windows-bootstrap"):
+            (out / NAMES[key]).write_bytes(executable)
 
 
 def package(platform, out, binaries):
-    if platform == "windows-setup":
-        windows_setup(out, binaries)
+    if platform in ("windows-setup", "windows-bootstrap"):
+        windows_setup(out)
         return
     archive = out / NAMES[platform]
     archive_root = NAMES[platform].removesuffix(".zip").removesuffix(".tar.gz")
@@ -138,7 +137,7 @@ def package(platform, out, binaries):
 
 
 def inspect_archive(platform, path):
-    if platform == "windows-setup":
+    if platform in ("windows-setup", "windows-bootstrap"):
         check_binary(path.read_bytes(), "windows")
         return
     prefix = path.name.removesuffix(".zip").removesuffix(".tar.gz")

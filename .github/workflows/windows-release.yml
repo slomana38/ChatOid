@@ -84,6 +84,9 @@ jobs:
             "$stem-windows-x64.zip" = 'application/zip'
             "$stem-sha256.txt" = 'text/plain'
           }
+          if (Test-Path -LiteralPath 'dist/ChatOid-Setup.exe') {
+            $packages['ChatOid-Setup.exe'] = 'application/octet-stream'
+          }
           foreach ($name in $packages.Keys) {
             $file = Get-Item -LiteralPath "dist/$name"
             $digest = 'sha256:' + (Get-FileHash -LiteralPath $file.FullName).Hash.ToLowerInvariant()
