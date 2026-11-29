@@ -57,6 +57,8 @@ def check_binary(data, platform):
 
 
 def windows_setup(out):
+    if "-" in VERSION:
+        raise ValueError("Prerelease versions are distributed as portable archives, not Windows setup packages")
     if os.name != "nt":
         raise ValueError("Build the Windows setup on Windows")
     compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"

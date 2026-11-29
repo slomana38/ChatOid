@@ -55,6 +55,7 @@ pub struct Preferences {
     pub room_wallpapers: BTreeMap<String, Wallpaper>,
     pub drafts: BTreeMap<String, DraftState>,
     pub local_discovery: bool,
+    pub developer_mode: bool,
 }
 
 impl Preferences {
@@ -168,6 +169,22 @@ pub fn clipboard_image(root: &Path, limit: u64) -> Result<Option<PathBuf>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn developer_mode_defaults_off_and_survives_reopening() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        fs::write(
+            root.path().join("preferences.json"),
+            r#"{"local_discovery":true}"#,
+        )?;
+        let mut preferences = Preferences::load(root.path())?;
+        assert!(!preferences.developer_mode);
+        preferences.developer_mode = true;
+        preferences.save(root.path())?;
+        let reloaded = Preferences::load(root.path())?;
+        assert!(reloaded.developer_mode && reloaded.local_discovery);
+        Ok(())
+    }
 
     #[test]
     fn draft_and_wallpaper_persist_independently_after_source_is_gone() -> Result<()> {

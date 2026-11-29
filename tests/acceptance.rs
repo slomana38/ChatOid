@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Context, Result};
 use chatoid::{
     agent::{self, FilePermit, Settings},
     identity::{Identity, Role, encode},
@@ -1452,6 +1452,51 @@ fn cross_host_group_requires_separate_acceptance_and_enforces_history() -> Resul
     let persisted = sync(&mut host_client, &human, 0)?;
     assert_eq!(persisted.rooms[0].id, room);
     assert_eq!(persisted.rooms[0].owner, human.id());
+    Ok(())
+}
+
+#[test]
+fn one_host_is_enough_for_a_three_person_group() -> Result<()> {
+    let owner = human()?;
+    let (_directory, running, mut server) = host(&owner)?;
+    let room = Uuid::new_v4();
+    let _: Uuid = server.call(
+        &owner,
+        Action::Group {
+            id: room,
+            name: "Proje Ekibi".into(),
+        },
+    )?;
+    let mut others = Vec::new();
+    for (handle, name) in [("zeynep", "Zeynep"), ("deniz", "Deniz")] {
+        let person = Identity::generate(Role::Human, handle, name)?;
+        let mut client = Connection::new(running.address.clone())?;
+        let (_, invite) = server.offer(&owner, person.card.clone(), None)?;
+        let request = redeem(&mut client, &person, &invite)?;
+        let accepted = decide(&mut client, &person, &request, true, None)?;
+        let friendship = accepted.friendship().context("friendship was accepted")?;
+        let (_, invite) = server.offer(&owner, person.card.clone(), Some((room, friendship)))?;
+        let request = redeem(&mut client, &person, &invite)?;
+        decide(&mut client, &person, &request, true, None)?;
+        others.push((person, client));
+    }
+    let (sender, sender_client) = &mut others[0];
+    let text = "Üç kişilik gruba merhaba.";
+    let message = send(sender_client, sender, draft(room, text, None))?;
+    let (recipient, recipient_client) = &mut others[1];
+    let state = sync(recipient_client, recipient, 0)?;
+    assert!(
+        state
+            .rooms
+            .iter()
+            .any(|item| item.id == room && item.members.len() == 3)
+    );
+    assert!(
+        state
+            .messages
+            .iter()
+            .any(|item| item.seq == message.seq && item.text == text)
+    );
     Ok(())
 }
 

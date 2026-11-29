@@ -1174,10 +1174,6 @@ pub fn bubble_text(
     }
 }
 
-pub fn chat_icon_button(ui: &mut Ui, send: bool, enabled: bool) -> egui::Response {
-    chat_button(ui, send, enabled, true)
-}
-
 fn chat_button(ui: &mut Ui, send: bool, enabled: bool, draw: bool) -> egui::Response {
     let colors = current(ui.ctx());
     let (size, label) = if send {
@@ -1551,7 +1547,7 @@ pub fn avatar_option(ui: &mut Ui, index: usize, selected: bool) -> egui::Respons
 }
 
 pub fn composer_popup(ui: &mut Ui, icon: Outline, label: &str, contents: impl FnOnce(&mut Ui)) {
-    let button = composer_button(ui, icon, label, false);
+    let button = work_tab(ui, icon, label, false);
     egui::Popup::menu(&button).show(contents);
 }
 

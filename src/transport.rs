@@ -3,7 +3,10 @@ use std::{
     io::{self, Read, Write},
     net::{SocketAddr, TcpListener},
     path::Path,
-    sync::{Arc, Once},
+    sync::{
+        Arc, Once,
+        atomic::{AtomicUsize, Ordering},
+    },
     thread,
     time::Duration,
 };
@@ -12,7 +15,7 @@ use anyhow::{Context, Result, ensure};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
 use reqwest::{
     StatusCode,
-    blocking::{Client, Response},
+    blocking::{Client, RequestBuilder, Response},
 };
 use rustls::{
     ClientConfig, DigitallySignedStruct, SignatureScheme,
@@ -158,6 +161,7 @@ pub fn start(directory: &Path, bind: SocketAddr, owner: &Identity) -> Result<Run
 struct Pinned {
     pin: String,
     provider: Arc<CryptoProvider>,
+    rejections: Arc<AtomicUsize>,
 }
 
 impl ServerCertVerifier for Pinned {
@@ -172,6 +176,7 @@ impl ServerCertVerifier for Pinned {
         if pin(end.as_ref()).ok().as_ref() == Some(&self.pin) {
             Ok(ServerCertVerified::assertion())
         } else {
+            self.rejections.fetch_add(1, Ordering::Relaxed);
             Err(rustls::Error::InvalidCertificate(
                 rustls::CertificateError::ApplicationVerificationFailure,
             ))
@@ -223,6 +228,15 @@ impl fmt::Display for RemoteError {
 }
 impl std::error::Error for RemoteError {}
 
+#[derive(Debug)]
+pub(crate) struct CertificateRejected;
+
+impl fmt::Display for CertificateRejected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("Beklenen sertifika doğrulanamadı")
+    }
+}
+
 fn parse<T: DeserializeOwned>(response: Response) -> Result<T> {
     let status = response.status();
     let max = 16 * 1024 * 1024;
@@ -243,18 +257,21 @@ pub struct Connection {
     http: Client,
     pub address: HostAddress,
     token: Option<(String, String)>,
+    certificate_rejections: Arc<AtomicUsize>,
 }
 
 impl Connection {
     pub fn new(address: HostAddress) -> Result<Self> {
         address.check()?;
         let provider = provider();
+        let certificate_rejections = Arc::new(AtomicUsize::new(0));
         let tls = ClientConfig::builder_with_provider(provider.clone())
             .with_safe_default_protocol_versions()?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pinned {
                 pin: address.pin.clone(),
                 provider,
+                rejections: Arc::clone(&certificate_rejections),
             }))
             .with_no_client_auth();
         let http = Client::builder()
@@ -268,6 +285,7 @@ impl Connection {
             http,
             address,
             token: None,
+            certificate_rejections,
         })
     }
 
@@ -275,12 +293,21 @@ impl Connection {
         format!("https://{}/v1/{path}", self.address.socket)
     }
 
+    fn send(&self, request: RequestBuilder) -> Result<Response> {
+        // reqwest does not preserve the verifier's typed error across the connector.
+        let previous = self.certificate_rejections.load(Ordering::Relaxed);
+        let response = request.send();
+        if response.is_err() && self.certificate_rejections.load(Ordering::Relaxed) != previous {
+            response.context(CertificateRejected)
+        } else {
+            Ok(response?)
+        }
+    }
+
     fn login(&mut self, identity: &Identity) -> Result<()> {
         let nonce: String = parse(
-            self.http
-                .post(self.url("challenge"))
-                .send()
-                .context("Host çevrimdışı veya sertifika doğrulanamadı")?,
+            self.send(self.http.post(self.url("challenge")))
+                .context("Sohbet bağlantısı kurulamadı")?,
         )?;
         let proof = identity.sign(
             "login",
@@ -290,15 +317,10 @@ impl Connection {
                 actor: identity.id().into(),
             },
         )?;
-        let token = parse(
-            self.http
-                .post(self.url("login"))
-                .json(&SignIn {
-                    card: identity.card.clone(),
-                    proof,
-                })
-                .send()?,
-        )?;
+        let token = parse(self.send(self.http.post(self.url("login")).json(&SignIn {
+            card: identity.card.clone(),
+            proof,
+        }))?)?;
         self.token = Some((identity.id().into(), token));
         Ok(())
     }
@@ -312,16 +334,17 @@ impl Connection {
             self.login(identity)?;
         }
         let call = |this: &Self| {
-            this.http
-                .post(this.url("action"))
-                .bearer_auth(
-                    this.token
-                        .as_ref()
-                        .map(|(_, token)| token.as_str())
-                        .unwrap_or_default(),
-                )
-                .json(&action)
-                .send()
+            this.send(
+                this.http
+                    .post(this.url("action"))
+                    .bearer_auth(
+                        this.token
+                            .as_ref()
+                            .map(|(_, token)| token.as_str())
+                            .unwrap_or_default(),
+                    )
+                    .json(&action),
+            )
         };
         let mut response = call(self).context("Host bağlantısı kesildi")?;
         if response.status() == StatusCode::UNAUTHORIZED {
@@ -384,10 +407,7 @@ impl Connection {
 
     pub fn friendship_active(&self, proof: &Friendship) -> Result<bool> {
         parse(
-            self.http
-                .post(self.url("friendship"))
-                .json(proof)
-                .send()
+            self.send(self.http.post(self.url("friendship")).json(proof))
                 .context("Arkadaşlık hostundan güncel doğrulama bekleniyor")?,
         )
     }
@@ -405,9 +425,7 @@ impl Connection {
             self.login(identity)?;
         }
         let send = |this: &Self| {
-            request(this)
-                .bearer_auth(&this.token.as_ref().expect("authenticated").1)
-                .send()
+            this.send(request(this).bearer_auth(&this.token.as_ref().expect("authenticated").1))
         };
         let mut response = send(self)?;
         if response.status() == StatusCode::UNAUTHORIZED {

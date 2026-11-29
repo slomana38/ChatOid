@@ -38,8 +38,16 @@ jobs:
       - run: cargo +stable test --locked --target ${{ matrix.target }}
       - run: cargo +stable build --release --locked --bins --target ${{ matrix.target }}
       - run: python tools/package.py ${{ matrix.platform }} --binaries target/${{ matrix.target }}/release
-      - name: Build Windows setup wizard
+      - name: Read package version
+        id: package
         if: matrix.platform == 'windows'
+        shell: pwsh
+        run: |
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "version=$version" >> $env:GITHUB_OUTPUT
+      - name: Build Windows setup wizard
+        if: matrix.platform == 'windows' && !contains(steps.package.outputs.version, '-')
         run: python tools/package.py windows-setup --binaries target/${{ matrix.target }}/release
       - uses: actions/upload-artifact@v4
         with:

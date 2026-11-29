@@ -30,6 +30,8 @@ const MAX_AUTOMATION_RECORDS: usize = 128;
 
 pub mod automation;
 
+use crate::vpn::{self, BindTarget};
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Selection {
     pub host: String,
@@ -87,6 +89,12 @@ pub struct Link {
     pub online: bool,
     #[serde(skip)]
     pub error: String,
+    #[serde(skip)]
+    pub last_attempt: Option<i64>,
+    #[serde(skip)]
+    pub last_connected: Option<i64>,
+    #[serde(skip)]
+    pub certificate_rejected: bool,
 }
 
 impl Link {
@@ -112,7 +120,16 @@ impl Link {
             avatar_current: None,
             online: false,
             error: String::new(),
+            last_attempt: None,
+            last_connected: None,
+            certificate_rejected: false,
         }
+    }
+
+    fn connection_failed(&mut self, error: &anyhow::Error) {
+        self.online = false;
+        self.certificate_rejected = error.is::<transport::CertificateRejected>();
+        self.error = format!("{error:#}");
     }
     pub fn cleared_through(&self, room: Uuid) -> i64 {
         self.cleared_through.get(&room).copied().unwrap_or_default()
@@ -156,6 +173,9 @@ pub struct Local {
     pub operator: Option<Card>,
     pub tickets: BTreeMap<Uuid, Ticket>,
     pub bind: Option<SocketAddr>,
+    pub tailscale_only: bool,
+    #[serde(skip)]
+    pub vpn_issue: Option<String>,
     pub settings: Settings,
     pub jobs: Vec<WorkspaceJob>,
     pub group_reviews: BTreeMap<String, String>,
@@ -255,6 +275,10 @@ impl Local {
                 .removals
                 .iter()
                 .any(|r| r.room == room && r.host == host.address.pin)
+    }
+
+    pub fn waiting_contact_deliveries(&self) -> impl Iterator<Item = &Card> {
+        self.pending_contacts.iter().map(|route| &route.data.card)
     }
 
     pub fn introduction_waiting(&self, id: Uuid) -> bool {
@@ -367,6 +391,13 @@ pub fn device_summary() -> DeviceSummary {
     }
 }
 
+#[derive(Clone)]
+pub enum ContactAction {
+    Offer(Card),
+    OfferContact(Signed<ContactRoute>),
+    ShareContact,
+}
+
 pub enum Command {
     LoadTaskModels,
     LoadTaskSkills,
@@ -381,7 +412,9 @@ pub enum Command {
     #[cfg(any(windows, target_os = "linux"))]
     DecideDesktopTarget(Uuid, Option<agent::window_tools::Target>),
     DecideTaskAction(Uuid, bool),
-    Start(SocketAddr),
+    ConnectNetwork(BindTarget),
+    RefreshConnection(String),
+    ConnectForContact(BindTarget, ContactAction),
     Stop,
     Import(String),
     Pair(String),
@@ -389,7 +422,11 @@ pub enum Command {
     OfferContact(Signed<ContactRoute>),
     ShareContact,
     EndFriendship(Selection),
-    Group(String),
+    CreateGroup {
+        id: Uuid,
+        name: String,
+        bind: Option<BindTarget>,
+    },
     Invite(Selection, Card),
     Decide(String, Box<Request>, bool),
     SendDraft(Selection, Uuid, String, Option<i64>, Option<PathBuf>),
@@ -722,10 +759,12 @@ impl Worker {
                 };
             }
         }
-        if let Some(bind) = self.local.bind
+        if self.local.tailscale_only {
+            self.maintain_tailscale();
+        } else if let Some(bind) = self.local.bind
             && let Err(error) = self.start(bind)
         {
-            self.notice = Some(format!("Host başlatılamadı. {error}"));
+            self.notice = Some(format!("Sohbet bağlantısı açılamadı. {error}"));
         }
         if !self.publish(&output) {
             return;
@@ -744,6 +783,7 @@ impl Worker {
                 Err(mpsc::RecvTimeoutError::Timeout) => {}
             }
             if next <= Instant::now() {
+                self.maintain_tailscale();
                 self.poll();
                 self.publish_workspace_activity();
                 next = Instant::now() + Duration::from_secs(2);
@@ -852,8 +892,84 @@ impl Worker {
         );
         let running = transport::start(&self.dir, bind, &self.identity)?;
         self.add_link(running.address.clone())?;
+        self.retry_after.remove(&running.address.pin);
         self.local.bind = Some(running.address.socket);
         self.running = Some(running);
+        Ok(())
+    }
+
+    fn connect_network(&mut self, target: BindTarget) -> Result<()> {
+        let bind = target.resolve()?;
+        let tailscale = matches!(target, BindTarget::Tailscale(_));
+        self.change_connection(bind)?;
+        self.local.tailscale_only = tailscale;
+        self.local.vpn_issue = None;
+        if tailscale {
+            self.notice = Some("Özel VPN üzerinden sohbetler açık.".into());
+        }
+        Ok(())
+    }
+
+    fn maintain_tailscale(&mut self) {
+        let Some(bind) = self.local.bind.filter(|_| self.local.tailscale_only) else {
+            return;
+        };
+        let issue = match vpn::addresses() {
+            Ok(ips) if ips.contains(&bind.ip()) => {
+                if self.running.is_none() {
+                    self.start(bind).err().map(|error| {
+                        format!("VPN adresi bulundu, ancak ChatOid bağlantısı açılamadı. {error:#}")
+                    })
+                } else {
+                    None
+                }
+            }
+            Ok(ips) if !ips.is_empty() => Some(
+                "VPN adresi değişti. Ayarlar → Bağlantılar’dan sohbetleri aç ve güncel bağlantıyı paylaş.".into(),
+            ),
+            Ok(_) => Some(
+                "Özel VPN bekleniyor. Tailscale’i aç ve aynı özel ağa katıl.".into(),
+            ),
+            Err(_) => Some("Bu cihazdaki özel VPN bağlantısı denetlenemedi.".into()),
+        };
+        if issue.is_some()
+            && let Some(running) = self.running.take()
+        {
+            if let Some(link) = self.local.hosts.get_mut(&running.address.pin) {
+                link.online = false;
+            }
+        }
+        if issue != self.local.vpn_issue {
+            self.notice = Some(
+                issue
+                    .clone()
+                    .unwrap_or_else(|| "Özel VPN üzerinden sohbetler açık.".into()),
+            );
+            self.local.vpn_issue = issue;
+        }
+    }
+
+    fn change_connection(&mut self, bind: SocketAddr) -> Result<()> {
+        let Some(previous) = self.running.as_ref().map(|host| host.address.socket) else {
+            return self.start(bind);
+        };
+        if previous == bind {
+            return Ok(());
+        }
+        self.running.take();
+        self.local.bind = None;
+        if let Err(error) = self.start(bind) {
+            let rollback = self.start(previous);
+            if let Err(rollback) = rollback {
+                if self.local.tailscale_only {
+                    self.local.bind = Some(previous);
+                }
+                return Err(error.context(format!("Önceki bağlantı da açılamadı: {rollback:#}")));
+            }
+            return Err(error.context("Yeni bağlantı açılamadı. Önceki bağlantı geri getirildi"));
+        }
+        self.notice =
+            Some("Bağlantı değişti. Diğer cihazlara güncel sohbet bağlantısını gönder.".into());
         Ok(())
     }
 
@@ -878,6 +994,18 @@ impl Worker {
         Ok(())
     }
 
+    fn create_group(&mut self, id: Uuid, name: String) -> Result<()> {
+        let pin = self
+            .running
+            .as_ref()
+            .context("Önce bu cihazdaki sohbetleri aç")?
+            .address
+            .pin
+            .clone();
+        let _: Uuid = self.call(&pin, Action::Group { id, name })?;
+        self.refresh(&pin)
+    }
+
     fn connect(&mut self, pin: &str) -> Result<&mut Connection> {
         if !self.connections.contains_key(pin) {
             let address = self
@@ -899,6 +1027,9 @@ impl Worker {
     }
 
     fn refresh(&mut self, pin: &str) -> Result<()> {
+        if let Some(link) = self.local.hosts.get_mut(pin) {
+            link.last_attempt = Some(now());
+        }
         let share_device = self.identity.card.data.role == Role::Agent
             && self.local.share_device.unwrap_or(true)
             && self.local.hosts[pin]
@@ -1016,7 +1147,9 @@ impl Worker {
                 .retain(|id, _| !removed.contains(id));
         }
         link.online = true;
+        link.certificate_rejected = false;
         link.error.clear();
+        link.last_connected = Some(now());
         for request in &link.requests {
             for card in [&request.from, &request.to] {
                 if card.data.key != self.identity.id() {
@@ -1117,6 +1250,12 @@ impl Worker {
         }
         let hosts: Vec<_> = self.local.hosts.keys().cloned().collect();
         for pin in hosts {
+            if self.local.vpn_issue.is_some()
+                && self.running.is_none()
+                && self.local.bind == self.local.hosts.get(&pin).map(|link| link.address.socket)
+            {
+                continue;
+            }
             if self
                 .retry_after
                 .get(&pin)
@@ -1133,8 +1272,7 @@ impl Worker {
                 }
                 Err(error) => {
                     let link = self.local.hosts.get_mut(&pin).expect("link present");
-                    link.online = false;
-                    link.error = error.to_string();
+                    link.connection_failed(&error);
                     self.retry_after
                         .insert(pin, Instant::now() + Duration::from_secs(6));
                 }
@@ -1771,8 +1909,7 @@ impl Worker {
                     }
                 }
                 Err(error) => {
-                    link.online = false;
-                    link.error = error.to_string();
+                    link.connection_failed(&error);
                     break;
                 }
             }
@@ -1810,8 +1947,7 @@ impl Worker {
                 link.queue.retain(|pending| pending.draft.id != job.id);
             }
             Err(error) if error.is::<reqwest::Error>() => {
-                link.online = false;
-                link.error = error.to_string();
+                link.connection_failed(&error);
                 self.retry_after
                     .insert(job.pin, Instant::now() + Duration::from_secs(6));
             }
@@ -2268,10 +2404,43 @@ impl Worker {
                 }
                 gate.decide(id, accept)?;
             }
-            Command::Start(bind) => self.start(bind)?,
+            Command::ConnectNetwork(target) => self.connect_network(target)?,
+            Command::ConnectForContact(target, action) => {
+                if self.running.is_none() {
+                    self.connect_network(target)?;
+                }
+                self.execute(match action {
+                    ContactAction::Offer(card) => Command::Offer(card),
+                    ContactAction::OfferContact(route) => Command::OfferContact(route),
+                    ContactAction::ShareContact => Command::ShareContact,
+                })?;
+            }
+            Command::RefreshConnection(pin) => {
+                self.retry_after.remove(&pin);
+                match self.refresh(&pin) {
+                    Ok(()) => {
+                        self.flush(&pin)?;
+                        self.notice = Some("Bağlantı çalışıyor.".into());
+                    }
+                    Err(error) => {
+                        if let Some(link) = self.local.hosts.get_mut(&pin) {
+                            link.connection_failed(&error);
+                            self.retry_after
+                                .insert(pin.clone(), Instant::now() + Duration::from_secs(6));
+                        }
+                        self.notice = Some(if self.local.hosts.get(&pin).is_some_and(|link| link.certificate_rejected) {
+                            "Bu bağlantıyı doğrulayamadık. Sohbeti açan kişiden yeni bir bağlantı iste."
+                        } else {
+                            "Şu anda bağlanamıyoruz. Sohbeti açan kişinin ChatOid uygulamasının açık olduğunu kontrol et."
+                        }.into());
+                    }
+                }
+            }
             Command::Stop => {
                 self.running.take();
                 self.local.bind = None;
+                self.local.tailscale_only = false;
+                self.local.vpn_issue = None;
             }
             Command::Import(code) if code.trim().starts_with("chatoid:card:") => {
                 let card: Card = unpack("card", &code)?;
@@ -2322,6 +2491,10 @@ impl Worker {
             }
             Command::OfferLocal(card) => {
                 if self.running.is_none() {
+                    ensure!(
+                        !self.local.tailscale_only,
+                        "Önce Tailscale bağlantısını aç veya Bağlantılar’dan bu cihazı seç."
+                    );
                     self.start("127.0.0.1:0".parse()?)?;
                 }
                 self.offer(card, None)?;
@@ -2475,22 +2648,13 @@ impl Worker {
                 }
                 self.notice = Some("Arkadaşlığı kaldırma bekliyor.".into());
             }
-            Command::Group(name) => {
-                let pin = self
-                    .running
-                    .as_ref()
-                    .context("Önce bu cihazda hostu başlat")?
-                    .address
-                    .pin
-                    .clone();
-                let _: Uuid = self.call(
-                    &pin,
-                    Action::Group {
-                        id: Uuid::new_v4(),
-                        name,
-                    },
-                )?;
-                self.refresh(&pin)?;
+            Command::CreateGroup { id, name, bind } => {
+                if self.running.is_none()
+                    && let Some(bind) = bind
+                {
+                    self.connect_network(bind)?;
+                }
+                self.create_group(id, name)?;
             }
             Command::Invite(selection, card) => {
                 match self.offer(card.clone(), Some(selection.clone())) {
@@ -5531,6 +5695,163 @@ mod tests {
     }
 
     #[test]
+    fn connection_diagnostics_distinguish_a_rejected_certificate() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let host = transport::start(directory.path(), "127.0.0.1:0".parse()?, &identity)?;
+        let mut address = host.address.clone();
+        address.pin = crate::identity::encode([9; 32]);
+        let mut link = Link::new(address.clone());
+        let result: Result<Sync> = Connection::new(address)?.call(
+            &identity,
+            Action::Sync {
+                after: 0,
+                grants: vec![],
+                read: BTreeMap::new(),
+                avatar: None,
+            },
+        );
+        let Err(error) = result else {
+            anyhow::bail!("Yanlış sertifika izi kabul edildi");
+        };
+        link.connection_failed(&error);
+        assert!(link.certificate_rejected, "{}", link.error);
+        Ok(())
+    }
+
+    #[test]
+    fn vpn_mode_does_not_start_a_local_listener_without_the_saved_vpn_address() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let guest = Identity::generate(Role::Human, "merve", "Merve")?;
+        let dir = directory.path().join(identity.id());
+        fs::create_dir_all(&dir)?;
+        let bind = "127.0.0.1:47821".parse()?;
+        {
+            let db = Database::open(dir.join("client.sqlite3"))?;
+            db.execute_batch("CREATE TABLE client(id INTEGER PRIMARY KEY, data TEXT NOT NULL)")?;
+            let local = Local {
+                bind: Some(bind),
+                tailscale_only: true,
+                ..Default::default()
+            };
+            db.execute(
+                "INSERT INTO client(id, data) VALUES(1, ?1)",
+                [serde_json::to_string(&local)?],
+            )?;
+        }
+        let session = Session::new(directory.path().to_owned(), identity, None)?;
+        let waiting = wait(&session, |view| view.local.tailscale_only)?;
+        assert!(waiting.host.is_none());
+        assert_eq!(waiting.local.bind, Some(bind));
+
+        session.send.send(Command::OfferLocal(guest.card))?;
+        let refused = wait(&session, |view| {
+            view.notice
+                .as_deref()
+                .is_some_and(|text| text.contains("Önce Tailscale bağlantısını aç"))
+        })?;
+        assert!(refused.host.is_none());
+        assert!(refused.local.tailscale_only);
+
+        session
+            .send
+            .send(Command::ConnectNetwork(BindTarget::Address(
+                "127.0.0.1:0".parse()?,
+            )))?;
+        let manual = wait(&session, |view| view.host.is_some())?;
+        assert!(!manual.local.tailscale_only);
+        assert!(manual.host.unwrap().socket.ip().is_loopback());
+        Ok(())
+    }
+
+    #[test]
+    fn changing_connection_preserves_rooms_and_restores_a_failed_change() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let session = Session::new(directory.path().into(), identity, None)?;
+        let room = Uuid::new_v4();
+        session.send.send(Command::CreateGroup {
+            id: room,
+            name: "Proje Ekibi".into(),
+            bind: Some(BindTarget::Address("127.0.0.1:0".parse()?)),
+        })?;
+        let initial = wait(&session, |view| {
+            view.local
+                .hosts
+                .values()
+                .any(|link| link.rooms.iter().any(|entry| entry.id == room))
+        })?
+        .host
+        .expect("local connection started");
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+        session
+            .send
+            .send(Command::ConnectNetwork(BindTarget::Address(
+                occupied.local_addr()?,
+            )))?;
+        let restored = wait(&session, |view| {
+            view.notice
+                .as_deref()
+                .is_some_and(|message| message.contains("Önceki bağlantı geri getirildi"))
+        })?;
+        assert_eq!(restored.host, Some(initial.clone()));
+        let destination = occupied.local_addr()?;
+        drop(occupied);
+        session
+            .send
+            .send(Command::ConnectNetwork(BindTarget::Address(destination)))?;
+        session
+            .send
+            .send(Command::RefreshConnection(initial.pin.clone()))?;
+        let changed = wait(&session, |view| {
+            view.notice.as_deref() == Some("Bağlantı çalışıyor.")
+        })?;
+        assert_eq!(changed.host.expect("new connection").socket, destination);
+        assert!(
+            changed.local.hosts[&initial.pin]
+                .rooms
+                .iter()
+                .any(|entry| entry.id == room)
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn guided_group_creation_starts_a_connection_and_reuses_its_id() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let identity = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let session = Session::new(directory.path().into(), identity, None)?;
+        let id = Uuid::new_v4();
+        let create = || Command::CreateGroup {
+            id,
+            name: "Proje Ekibi".into(),
+            bind: Some(BindTarget::Address(
+                "127.0.0.1:0".parse().expect("valid socket"),
+            )),
+        };
+        session.send.send(create())?;
+        let view = wait(&session, |view| {
+            view.local
+                .hosts
+                .values()
+                .any(|link| link.rooms.iter().any(|room| room.id == id))
+        })?;
+        let host = view.host.expect("local connection started");
+        session.send.send(create())?;
+        session
+            .send
+            .send(Command::RefreshConnection(host.pin.clone()))?;
+        let view = wait(&session, |view| {
+            view.notice.as_deref() == Some("Bağlantı çalışıyor.")
+        })?;
+        let link = &view.local.hosts[&host.pin];
+        assert_eq!(link.rooms.iter().filter(|room| room.group).count(), 1);
+        assert!(link.online && link.last_connected.is_some() && link.last_attempt.is_some());
+        Ok(())
+    }
+
+    #[test]
     fn desktop_client_keeps_archive_and_reconnects_its_outbox() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let alice = Identity::generate(Role::Human, "alice", "Alice")?;
@@ -5540,7 +5861,11 @@ mod tests {
         let sender = Session::new(profiles.clone(), alice.clone(), Some(inbox.clone()))?;
         assert!(Session::new(profiles.clone(), alice.clone(), None).is_err());
         let guest = Session::new(profiles.clone(), bob.clone(), Some(inbox))?;
-        sender.send.send(Command::Start("127.0.0.1:0".parse()?))?;
+        sender
+            .send
+            .send(Command::ConnectNetwork(BindTarget::Address(
+                "127.0.0.1:0".parse()?,
+            )))?;
         let address = wait(&sender, |view| view.host.is_some())?.host.unwrap();
         sender
             .send
@@ -5608,7 +5933,9 @@ mod tests {
         wait(&guest, |view| {
             !view.local.hosts[&address.pin].queue.is_empty()
         })?;
-        sender.send.send(Command::Start(address.socket))?;
+        sender
+            .send
+            .send(Command::ConnectNetwork(BindTarget::Address(address.socket)))?;
         wait(&sender, |view| {
             view.local.hosts[&address.pin].messages.len() == 2
         })?;

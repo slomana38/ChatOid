@@ -7,3 +7,4 @@ mod local_file;
 pub mod protocol;
 mod session;
 pub mod transport;
+mod vpn;

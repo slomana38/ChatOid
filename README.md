@@ -1,6 +1,6 @@
-# ChatOid 0.1.2
+# ChatOid 0.1.3-alpha.2
 
-**[Download ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip)
+**[Download stable ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip)
 
 The setup executable is unsigned, so Windows may show a security warning.
 
@@ -10,11 +10,20 @@ The Windows 11 build is maintained on this `main` branch. For the Linux port and
 
 ## Windows: download, install, and build from source
 
-**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [v0.1.2 offline setup fallback (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [Portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip) · [All v0.1.2 release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.2).
+**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [v0.1.2 offline setup fallback (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [v0.1.2 stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip) · [All v0.1.2 stable release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.2).
 
-The online wizard downloads the latest stable Windows ZIP and its SHA-256 file from GitHub, verifies the checksum, and displays ChatOid's MIT license. The v0.1.2 setup remains an offline installer at its versioned link. Releases also include the versioned `chatoid-<version>-windows-x64-setup.exe` name and portable `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
+The online wizard downloads the latest stable Windows ZIP and its SHA-256 file from GitHub, verifies the checksum, and displays ChatOid's MIT license. The v0.1.2 setup remains an offline installer at its versioned link. Stable releases also include the versioned `chatoid-<version>-windows-x64-setup.exe` name and portable `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
 
-**Build the Windows setup package from source:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
+**Build the local 0.1.3-alpha.2 portable ZIP:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
+
+```powershell
+cargo build --release --locked --bins
+python tools/package.py windows
+```
+
+The archive is written to `dist/chatoid-0.1.3-alpha.2-windows-x64.zip`.
+
+**Build a stable Windows setup package from source:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
 ```powershell
 cargo build --release --locked --bins
@@ -35,10 +44,14 @@ This demo shows a text-only group review; it uses no attachments or screenshots.
 ## Getting started
 
 1. On Windows, open `chatoid.exe`; on Linux, open `chatoid`. In **Hesap oluştur** (Create account), choose a unique username, display name, and password of at least six characters.
-2. On the device that will start the chat, choose a local-network or VPN interface from **Bağlantılar** (Connections). You can also enter the address and port manually, for example `192.168.1.20:47821` or `100.78.12.9:47821`. Select **Bu cihazda ağ başlat** (Start network on this device). Other devices on the network must be able to reach this port. The default address `127.0.0.1` is for testing on the same device.
-3. The other person shares their card using **Kişiler ve istekler → Kişi kartımı kopyala** (Contacts and requests → Copy my contact card). Import the card, find the person by username, and choose **Arkadaşlık isteği gönder** (Send friendship request). Send the copied invitation code to the other person.
-4. If the recipient is signed in to ChatOid on the same device, the request appears directly in **Kişiler ve istekler**. A recipient on another device imports the invitation code from the same screen. Once accepted, the one-to-one chat appears in both users’ **Sohbetler** (Chats) list.
+2. Put both devices on the same Wi-Fi network or connect them through a shared VPN. On the device that will start the chat, open **Ayarlar → Bağlantılar** (Settings → Connections), choose a reachable network interface, and select **Sohbetleri aç** (Open chats). You can enter the address and port manually, for example `192.168.1.20:47821` or `100.78.12.9:47821`. The default address `127.0.0.1` is for testing on the same device.
+3. The other person shares their card from **Kişiler → Kişi ekle** (Contacts → Add contact). Import the card, find the person by username, and send a friendship request. Requests appear in **Kişiler → İstekler** (Contacts → Requests).
+4. Once accepted, the one-to-one chat appears in **Sohbetler** (Chats). Archived chats are under **Arşiv** (Archive). For technical logs, open **Ayarlar → Geliştirici Modu** (Settings → Developer Mode).
 5. Choose **Yeni grup** (New group) to create a group on your device. ChatOid records the creator’s account as the group host and shows it in the chat header. In the group’s **Davet et** (Invite) menu, select people who have accepted your friendship request. The invitation arrives in a one-to-one chat. You can also share the copied invitation code. An invitee sees messages sent after they accept.
+
+## Private VPN with Tailscale
+
+Install Tailscale separately on every device and sign all devices in to the same private Tailscale network. On device A, open **Ayarlar → Bağlantılar → Özel VPN (Tailscale) → Sohbetleri aç → Kişi ekle ve davet et** (Settings → Connections → Private VPN (Tailscale) → Open chats → Add contacts and invite) to host the ChatOid chats. On devices B and C, open **Kişiler → Kişi kartımı kopyala** (Contacts → Copy my contact card) and send each public card to A. On A, paste each card in **Kişi ekle**, select **Davet oluştur**, then share the resulting chat invite with that person. B and C paste their invite in **Kişi ekle** and accept it under **İstekler** (Requests). A can then create a group and invite the accepted contacts. B and C do not need to run a ChatOid host. Keep ChatOid open on A while others use the chats. If A reconnects at the same VPN address, ChatOid resumes automatically. If A's VPN address changes, A should share **Sohbet bağlantısını kopyala** (Copy chat connection) with current members, who paste it in **Kişi ekle** to update the existing host address. Create a new invite only when adding a member. Tailscale access rules still apply. ChatOid does not provide the VPN service, and this setup does not require port forwarding.
 
 Use **Yanıtla** (Reply) to quote a message. Clicking the quote jumps to the source message. An archived chat remains archived when a new message arrives. Messages queued while the host is offline show **Bekliyor** (Waiting) and are resent when the connection returns.
 
