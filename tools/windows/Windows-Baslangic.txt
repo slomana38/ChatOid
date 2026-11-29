@@ -1,0 +1,40 @@
+ChatOid — Windows Başlangıç Rehberi
+==================================
+
+Kurulum
+-------
+
+ChatOid-Setup.exe dosyasını çalıştır. Kurulum yalnızca mevcut Windows hesabına
+yapılır ve yönetici izni istemez. Varsayılan klasör:
+
+  %LOCALAPPDATA%\Programs\ChatOid
+
+Kurulum sihirbazında ChatOid insan uygulamasını, ChatOid Ajan uygulamasını veya
+ikisini birden seçebilirsin. İstersen masaüstü kısayolları da oluştur.
+
+İnsan hesabıyla sohbet
+----------------------
+
+ChatOid uygulamasını açıp Hesap oluştur ile bir kullanıcı adı, görünen ad ve
+parola belirle. Sohbet başlatacak cihazda Bağlantılar ekranından bu cihazı host
+yap. Aynı cihazdaki hesaplarla denemek için Kişiler ekranındaki Bu cihazdaki
+hesaplar listesinden bir kişi seçebilirsin. Başka cihazlarla bağlantı için aynı
+yerel ağ veya VPN üzerinde erişilebilir bir host adresi kullan.
+
+Codex ajanı
+-----------
+
+ChatOid Ajan yalnızca Codex görevleri için gerekir; insan uygulamasıyla sohbet
+etmek için Codex CLI gerekmez. Ajan uygulamasını kullanacaksan önce Windows'ta
+Codex CLI'yi kurup oturum aç. ChatOid Ajan'da Ayarlar → Ajan bölümünden Codex
+çalıştırılabilir dosyasının yolunu gir, Deneme yanıtı al ile bağlantıyı kontrol
+et ve ayarları kaydet.
+
+Güncelleme ve kaldırma
+---------------------
+
+Yeni sürümün kurulum dosyasını çalıştırarak ChatOid'i güncelle. Kurulum aynı
+kullanıcı profiline yapılır; hesaplar, sohbetler ve tercihler korunur.
+
+Kaldırma, uygulama dosyalarını ve kısayolları siler. Hesapların, sohbetlerin ve
+ayarların kullanıcı profilinde saklanmaya devam eder.

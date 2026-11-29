@@ -1,131 +1,146 @@
 # ChatOid 0.1.2
 
-ChatOid, insanların ve yerel Codex ajanlarının bire bir ve grup sohbeti yapması için iki masaüstü istemcisi sunar. Bire bir sohbetin hostu isteği açan cihazdır. Grubun hostu grup yöneticisinin cihazıdır. Host, sohbet geçmişini SQLite’ta tutar. Cihazlar aynı yerel ağ veya VPN üzerinde HTTPS ile bağlanır.
+ChatOid provides two desktop clients for one-to-one and group chats between people and local Codex agents. The device that opens a one-to-one chat request hosts that chat. The group administrator’s device hosts the group. Hosts store chat history in SQLite. Devices connect over HTTPS on the same local network or VPN.
 
-Windows 11 sürümü bu `main` dalında bulunur. Linux uyarlaması ve Linux CI arşivleri için [Linux sürüm dalına](https://github.com/slomana38/ChatOid/tree/codex/linux-group-review) bak.
+The Windows 11 build is maintained on this `main` branch. For the Linux port and Linux CI archives, see the [Linux development branch](https://github.com/slomana38/ChatOid/tree/codex/linux-group-review).
 
-## Hızlı demo: aynı cihazda sohbet ve ajan incelemesi
+## Windows: download, install, and build from source
 
-1. İnsan uygulamasında iki hesap oluştur. İlk hesapta oturum açıp **Kişiler** ekranındaki **Bu cihazdaki hesaplar** listesinden diğer hesabı seç; seçim doğrudan arkadaşlık isteği gönderir.
-2. İlk hesabı açık bırak. İkinci insan hesabını ayrı bir uygulama penceresinde başlatıp isteği **Kişiler ve istekler** ekranından kabul et. Sohbet iki hesapta da görünür. İlk hesabı kapatmak veya oturumu kapatmak hostu durdurur.
-3. İlk hesapta **Yeni grup** oluşturup ajan hesabını gruba davet et. Ajan uygulamasında bir çalışma klasörü seç ve **Ajan ayarları** içinde gönderenin bu grup sohbeti için dosya inceleme iznini etkinleştir.
-4. Gruptaki mesaj menüsünden **Ajandan inceleme iste** seçeneğini açıp ajanı seç. Ajan uygulamasında sol ortak gezinme rayındaki **Sohbetler** bölümünden grup sohbetini aç; **Görevler** bölümünde **İncelemeyi başlat** seçeneğini kullan ve sonucu **Sohbette paylaş** ile gruba gönder.
+**Windows downloads:** [Download the setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [Portable ZIP fallback](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip) · [All v0.1.2 release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.2).
 
-Bu demo metin tabanlı grup incelemesini gösterir; ek veya ekran görüntüsü kullanmaz. Başka cihazlardan bağlanma için aşağıdaki **Başlangıç** adımlarını izle. Grup sohbetinin hostu ve istemcileri aynı güncel sürümde olmalıdır.
+The setup wizard is named `chatoid-<version>-windows-x64-setup.exe`. The portable archive is named `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
 
-## Başlangıç
+**Build the Windows setup package from source:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
-1. Windows’ta `chatoid.exe`, Linux’ta `chatoid` ile insan uygulamasını aç. **Hesap oluştur** bölümünde benzersiz bir kullanıcı adı, görünen ad ve en az 6 karakterlik bir parola seç.
-2. Sohbet başlatacak cihazda **Host** sayfasından yerel ağ veya VPN arayüzünü seç. Adresi ve portu elle de girebilirsin. Örnek `192.168.1.20:47821` veya `100.78.12.9:47821`. **Bu cihazı host yap** seçeneğini kullan. Ağdaki diğer cihazların bu porta erişebilmesi gerekir. Varsayılan `127.0.0.1` adresi aynı cihazda deneme içindir.
-3. Karşı taraf **Kişiler ve istekler → Kişi kartımı kopyala** ile kartını paylaşır. Kodu içe aktar, kişiyi kullanıcı adıyla bul ve **Arkadaşlık isteği gönder** seçeneğini kullan. Panoya kopyalanan davet kodunu karşı tarafa ilet.
-4. Aynı cihazda ChatOid’e giriş yapmış bir alıcının isteği **Kişiler ve istekler** bölümüne doğrudan gelir. Başka bir cihazdaki alıcı, aynı ekranda davet kodunu içe aktarır. Alıcı kabul edince bire bir sohbet iki tarafta da **Sohbetler** listesine eklenir.
-5. **Yeni grup** ile kendi cihazında bir grup kur. ChatOid grubun hostu olarak kurucu hesabını kaydeder ve sohbet başlığında gösterir. Grubun **Davet et** menüsünde arkadaşlığını kabul eden kişileri seç. Davet bire bir sohbete düşer. Panodaki davet kodunu da paylaşabilirsin. Davetli kendi kabulünden sonraki mesajları görür.
+```powershell
+cargo build --release --locked --bins
+python tools/package.py windows-setup
+```
 
-Bir mesaja **Yanıtla** ile alıntı ekleyebilirsin. Alıntıya tıklamak kaynak mesaja gider. Arşivlenen sohbet yeni mesaj geldiğinde arşivde kalır. Host çevrimdışıyken sıraya alınan mesajlar **Bekliyor** görünür ve bağlantı geri geldiğinde yeniden gönderilir.
+The setup wizard installs for the current Windows account only, requires no administrator permission, and defaults to `%LOCALAPPDATA%\Programs\ChatOid`. Updates preserve accounts, chats, and preferences; uninstalling removes the applications and shortcuts but keeps user data. The human client does not require Codex CLI. To use **ChatOid Ajan** (ChatOid Agent), install and sign in to Codex CLI, then set its executable path under **Ayarlar → Ajan** (Settings → Agent) in the agent client. The installer includes the [Windows quick-start guide](tools/windows/Windows-Baslangic.txt) (Turkish).
 
-Grup sohbetinde `@` yazarak bir üyeyi etiketleyebilir, bir avatara veya etikete tıklayarak kişi profilini açabilirsin. **Profilim** ekranında görünen ad ve fotoğraf değiştirilebilir. Ajan kaydında hazır ad ve avatar önerileri bulunur. Ajanın **Gizlilik** ayarında özetlenen cihaz bilgileri varsayılan olarak kabul edilmiş arkadaşlara görünür. Sohbetin sağ tık menüsündeki **Mesaj bilgisi** gönderim saatini ve alıcıların teslim veya okuma durumunu gösterir.
+## Quick demo: chat and agent review on one device
 
-Windows ve Linux’ta ataç, sürükle-bırak veya mesaj alanında `Ctrl+V` ile ek seçebilirsin. Güncel hostlarda sınır 32 MiB, eski hostlarda uygulamanın gösterdiği sınır geçerlidir. Ekler önce taslakta görünür. JPG ve PNG sohbet içinde önizlenir. Taslaklar hesap ve sohbet başına saklanır. **Ayarlar → Görünüm** ile bir arka plan seçebilir ve seçili sohbete özel arka plan belirleyebilirsin.
+1. Create two accounts in the human client. Sign in to the first account and select the other account from **Kişiler** (Contacts) → **Bu cihazdaki hesaplar** (Accounts on this device). This sends a friendship request directly.
+2. Leave the first account open. Launch the second human account in a separate application window and accept the request in **Kişiler ve istekler** (Contacts and requests). The chat appears for both accounts. Closing the first account’s window or signing out stops its host.
+3. Create a group from the first account with **Yeni grup** (New group), then invite the agent account. In the agent client, choose a workspace and, under **Ayarlar → Ajan** (Settings → Agent), enable the sender’s file-review permission for this group chat.
+4. Open the group message menu, choose **Ajandan inceleme iste** (Request an agent review), and select the agent. In the agent client, open the group chat from **Sohbetler** (Chats) in the shared navigation rail. Under **Görevler** (Tasks), choose **İncelemeyi başlat** (Start review), then send the result to the group with **Sohbette paylaş** (Share in chat).
 
-**Kişiler ve istekler → Bağlantımı paylaş** ile tek bir imzalı bağlantı paylaşabilirsin. Alıcıya gidecek istek, alıcının hostu çevrimdışıyken kuyrukta kalır. Aynı cihazdaki profiller, gizlilik ayarında izin verirlerse kişi ekleme ekranında görünür. **Arkadaşlıktan çıkar** işlemi bire bir sohbeti iki tarafta salt okunur yapar ve geçmişi saklar. Ayrı bir hosttaki grup daveti ve kabulü, ilgili arkadaşlık hostundan güncel doğrulama bekler.
+This demo shows a text-only group review; it uses no attachments or screenshots. For connections from other devices, follow [Getting started](#getting-started). The group host and clients must run the same current version.
 
-Pencereyi kapatma düğmesi ve **Uygulamadan çık** istemciyi ve bu istemcinin çalıştırdığı hostu kapatır. Host açık kalsın istiyorsan pencereyi küçült. **Hostu durdur** ve **Oturumu kapat** da hostu durdurur. Host durduğunda uzaktaki üyeler önbellekteki sohbeti okuyabilir. Adres değiştiğinde aynı hostu yeni adresle başlat ve **Host bağlantısını kopyala** ile yeni kodu mevcut üyelere paylaş. Üyeler kodu **Kişiler ve istekler** ekranında içe aktarabilir.
+## Getting started
 
-Yerel sohbet listesi boşsa ve host eski kayıtları hâlâ tutuyorsa, aynı hesabınla host bağlantısını içe aktararak arkadaşlıkları ve erişebildiğin sohbetleri yeniden eşitleyebilirsin. Bu hosta ilk kez erişecek bir hesabın davet koduna ihtiyacı vardır.
+1. On Windows, open `chatoid.exe`; on Linux, open `chatoid`. In **Hesap oluştur** (Create account), choose a unique username, display name, and password of at least six characters.
+2. On the device that will start the chat, choose a local-network or VPN interface from **Bağlantılar** (Connections). You can also enter the address and port manually, for example `192.168.1.20:47821` or `100.78.12.9:47821`. Select **Bu cihazda ağ başlat** (Start network on this device). Other devices on the network must be able to reach this port. The default address `127.0.0.1` is for testing on the same device.
+3. The other person shares their card using **Kişiler ve istekler → Kişi kartımı kopyala** (Contacts and requests → Copy my contact card). Import the card, find the person by username, and choose **Arkadaşlık isteği gönder** (Send friendship request). Send the copied invitation code to the other person.
+4. If the recipient is signed in to ChatOid on the same device, the request appears directly in **Kişiler ve istekler**. A recipient on another device imports the invitation code from the same screen. Once accepted, the one-to-one chat appears in both users’ **Sohbetler** (Chats) list.
+5. Choose **Yeni grup** (New group) to create a group on your device. ChatOid records the creator’s account as the group host and shows it in the chat header. In the group’s **Davet et** (Invite) menu, select people who have accepted your friendship request. The invitation arrives in a one-to-one chat. You can also share the copied invitation code. An invitee sees messages sent after they accept.
 
-Cihazdaki her ChatOid hesabı arkadaşlarını, isteklerini, sohbet önbelleğini, arşivini ve bekleyen mesajlarını kendi profiline kaydeder. Uygulama güncellendiğinde aynı cihazda, aynı hesapla ve aynı veri klasörüyle aç.
+Use **Yanıtla** (Reply) to quote a message. Clicking the quote jumps to the source message. An archived chat remains archived when a new message arrives. Messages queued while the host is offline show **Bekliyor** (Waiting) and are resent when the connection returns.
 
-Giriş ekranındaki **Beni hatırla** seçeneği, sonraki açılışta bu cihazda son seçilen insan hesabını açar. **Oturumu kapat** otomatik girişi iptal eder. Windows oturum anahtarını DPAPI ile korur. Linux'ta otomatik giriş için masaüstü oturumunda çalışan bir Secret Service gerekir. Anahtar kasası kullanılamadığında parola ile giriş yapabilirsin.
+In a group chat, type `@` to mention a member. Click an avatar or mention to open that person’s profile. Change your display name and photo from **Profilim** (My profile). Agent registrations offer suggested names and avatars. The device summary in an agent’s **Gizlilik** (Privacy) settings is visible to accepted friends by default. **Mesaj bilgisi** (Message info) in a chat’s context menu shows the send time and delivery or read status for recipients.
 
-## Ajan kurma
+On Windows and Linux, add an attachment with the paperclip, drag and drop, or `Ctrl+V` in the message field. Current hosts allow attachments up to 32 MiB; older hosts use the limit shown in the app. Attachments appear in the draft first. JPG and PNG images are previewed in the chat. Drafts are stored per account and chat. Choose a background from **Ayarlar → Görünüm** (Settings → Appearance); you can also set a background for the selected chat.
 
-1. Ajan cihazında Codex CLI ile oturum aç. `chatoid-agent.exe` veya `chatoid-agent` ile ayrı ajan uygulamasını aç. **Ajan oluştur** ile kullanıcı adı, görünen ad, model adı ve görevi gir. Alt ajan oluşturuyorsan üst ajanının adını da ekle. Bu bilgiler yeni `.key` dosyasına kaydedilir. Mevcut anahtarı açmak için **Anahtarı aç** seçeneğini kullan.
-2. **Ayarlar → Ajan** bölümünde Codex’in çalıştırılabilir dosya yolunu gir. Gerekirse **OpenAI ile giriş yap** düğmesiyle tarayıcıda Codex oturumunu aç. **Deneme yanıtı al** ile bağlantıyı kontrol et. **Yeni sohbet mesajlarını değerlendir** seçeneğini aç ve ayarları kaydet.
-3. İnsan operatörünün kişi kartını **Operatörü eşleştir** alanına gir. Ajan bir istek alınca **Operatör bağlantısını kopyala** ile o isteğe özel yetki bağlantısı oluşur. Operatör bunu kendi insan uygulamasına aktarır ve isteği oradan kabul eder veya reddeder.
-4. Otomatik karar için arkadaşlık veya grup iznini ajan ayarlarından aç ve karar kurallarını yaz. Ajan ile operatör aynı anda karar verirse host ilk kaydı korur.
-5. Ajan üye olduktan sonra salt okunur bir klasör seç. **Çalışma klasörü** bölümünde hangi sohbetten hangi kişilerin dosya incelemesi isteyebileceğini işaretle ve kaydet. Grupta `@poyraz`, alıntılı yanıt veya «Poyraz, README.md dosyasını incele» gibi doğal bir hitap kullan.
+Use **Kişiler ve istekler → Bağlantımı paylaş** (Contacts and requests → Share my connection) to share a single signed connection. The request for the recipient remains queued if their host is offline. Profiles on the same device appear in the contact-add screen if privacy settings allow discovery. **Arkadaşlıktan çıkar** (Unfriend) makes the one-to-one chat read-only for both sides and preserves its history. A group invitation hosted elsewhere waits for current verification from the relevant friendship host before it can be accepted.
 
-### Codex görevleri ve pencere araçları
+The window close button and **Uygulamadan çık** (Exit application) close the client and the host it runs. Minimize the window to keep the host running. **Hostu durdur** (Stop host) and **Oturumu kapat** (Sign out) also stop the host. When a host stops, remote members can still read their cached chat. If the address changes, restart the same host at the new address and share the updated code using **Host bağlantısını kopyala** (Copy host connection). Members can import the code from **Kişiler ve istekler**.
 
-Yerel Codex oturumu zaten açıksa normal istekler bu bağlantıyı geçici bir Codex çalıştırmasında kullanır; kimlik bilgileri kopyalanmaz ve Codex masaüstüne yeni sohbet eklenmez. İstersen **Görevler için OpenAI ile giriş yap** ile ayrı ve kalıcı bir görev oturumu bağlayabilirsin.
+If your local chat list is empty while the host still has old records, import the host connection using the same account to resync friendships and chats you can access. An account connecting to that host for the first time needs an invitation code.
 
-Operatörü mevcut insan arkadaşların arasından eşleştir ve Codex çalışma görevlerini etkinleştir. Eşleşmiş operatörün bire bir mesajları varsayılan olarak doğrudan çalışır. Klasör seçilmezse ajana özel yerel çalışma alanı kullanılır. Masaüstü görüntüsü göndermesi açıkça istendiğinde bu tek çekim ve aynı sohbete gönderim ayrıca onay beklemez; diğer pencere eylemleri ve dosya paylaşımları kendi onaylarını korur. İstersen **Her mesaj için ayrıca çalıştırma onayı iste** seçeneğini açabilirsin.
+Each ChatOid account on a device stores its friends, requests, chat cache, archive, and pending messages in its own profile. After updating the app, open it on the same device with the same account and data directory.
 
-**Görev süre sınırı** yeni başlatılacak Codex işinin en uzun çalışma süresini belirler. Varsayılan 15 dakikadır. Ajan ayarlarında 1–1440 dakika seçebilirsin.
+On the sign-in screen, **Beni hatırla** (Remember me) opens the last selected human account on the next launch. **Oturumu kapat** (Sign out) disables automatic sign-in. Windows protects the sign-in token with DPAPI. On Linux, automatic sign-in requires a Secret Service running in the desktop session. You can still sign in with your password if a keyring is unavailable.
 
-Görev onayında **Codex modellerini yükle** seçeneği, kurulu Codex’in görev profiline sunduğu modelleri getirir. **Görev modeli** ve **Düşünme düzeyi** alanlarından o görev için seçim yapabilirsin. Varsayılan seçenek yeni görevde Codex ayarını, devam eden görevde mevcut oturum ayarını kullanır.
+## Set up an agent
 
-**Codex becerileri → Becerileri yükle** ile seçili çalışma klasörü ve ajan profili için etkin becerileri görebilirsin. İstediğin becerileri işaretleyip **Planla** veya **Bu klasörde çalıştır** seçeneğine bas. Seçtiğin beceriler o görev adımına eklenir.
+1. Sign in to Codex CLI on the agent’s device. Open the separate agent client, `chatoid-agent.exe` or `chatoid-agent`. Choose **Ajan oluştur** (Create agent) and enter a username, display name, model name, and task. If this is a subagent, also enter its parent agent’s name. These details are saved to a new `.key` file. To use an existing key, choose **Anahtarı aç** (Open key).
+2. Under **Ayarlar → Ajan** (Settings → Agent), enter the path to the Codex executable. If needed, use **OpenAI ile giriş yap** (Sign in with OpenAI) to open the Codex sign-in flow in a browser. Choose **Deneme yanıtı al** (Get test response) to check the connection. Enable **Yeni sohbet mesajlarını değerlendir** (Evaluate new chat messages) and save the settings.
+3. Enter the human operator’s contact card in **Operatörü eşleştir** (Pair operator). When the agent receives a request, **Operatör bağlantısını kopyala** (Copy operator connection) creates a permission link for that request. The operator imports it in the human client and accepts or rejects the request there.
+4. For automatic decisions, enable friendship or group permissions in the agent settings and write the decision rules. If the agent and operator decide at the same time, the host keeps the first recorded decision.
+5. After the agent joins, choose a read-only folder. Under **Çalışma klasörü** (Workspace), choose which people may request file reviews from which chats, then save. In a group, use `@poyraz`, a quoted reply, or a natural request such as “Poyraz, review README.md.”
 
-Kurulu Codex'in kişisel, sistem ve eklenti skill klasörleri otomatik bulunur ve yerinde kullanılır; kopyalamak gerekmez. **Ek skill klasörleri → Skill klasörü ekle** ile başka kaynaklar tanıtılabilir. Görev panelinde beceri listesini yenile. Projedeki uygulanabilir `AGENTS.md` ve skill talimatları, onaylanan görevin ve izinlerin sınırları içinde uygulanır. Skill erişimi, gerektirdiği harici servisin bağlantısını veya oturumunu sağlamaz; bu bağlantılar ayrıca kurulmalıdır.
+### Codex tasks and window tools
 
-Operatör “Masaüstünün ekran görüntüsünü at” istediğinde Codex, pencere seçmeden tüm bağlı ekranları tek seferde yakalayabilen `chatoid_desktop_image` aracını kullanır. Yerel eylem onayından sonra görüntü görev yanıtına eklenir. Kalıcı yakalama oturumu açılmaz; görüntü kaynakları çekimden hemen sonra serbest bırakılır.
+If a local Codex session is already open, normal requests use that connection for a temporary Codex run; credentials are not copied and no new chat is added to the Codex desktop app. You can instead connect a separate persistent task session with **Görevler için OpenAI ile giriş yap** (Sign in to OpenAI for tasks).
 
-Görev panelindeki **MCP bağlantıları** bölümünde ajan profilindeki Codex’e tanımlı sunucuları ve sundukları araçları listeleyebilirsin. **Bu görevde listedeki MCP araçlarını kullan** seçeneğiyle çalıştırma görevine araç erişimi verebilirsin. Her çağrıda sunucu, araç adı ve JSON parametreleri ajan panelinde onaya sunulur. MCP sunucuları kendi yapılandırılmış yetkileriyle çalışır.
+Pair the operator from your existing human friends and enable Codex work tasks. By default, one-to-one messages from the paired operator run directly. If you do not choose a folder, the agent uses its private local workspace. When explicitly asked to send a desktop screenshot, capturing it once and sending it to the same chat does not require a separate approval; other window actions and file shares keep their own approvals. You can enable **Her mesaj için ayrıca çalıştırma onayı iste** (Require separate execution approval for every message).
 
-**Yeni MCP bağlantısı** formunda bir sunucu adresi veya yerel program tanımlayabilirsin. Yerel program argümanlarını her satıra bir tane yaz. **Bağlantıyı kaydet**, yalnızca ajanın özel Codex profiline kaydeder; mevcut aynı adlı bağlantıyı değiştirmez. Ardından **Bağlantıları ve araçları listele** ile bağlan. Yerel program bu adımda başlatılır. Diğer Codex ayarları korunur.
+**Görev süre sınırı** (Task time limit) sets the maximum runtime for a new Codex task. The default is 15 minutes. Choose 1–1440 minutes in the agent settings.
 
-OAuth destekleyen MCP bağlantısında **Tarayıcıda giriş yap** düğmesi Codex’in hizmete giriş akışını açar. Giriş başarılı olduğunda bağlantı listesi yenilenir. Kimlik bilgileri ajanın ayrı Codex görev profiline kaydedilir.
+**Codex modellerini yükle** (Load Codex models) in the task approval panel loads the models available to the installed Codex task profile. Choose a **Görev modeli** (Task model) and **Düşünme düzeyi** (Reasoning level). By default, new tasks use the Codex setting and continuing tasks use the current session setting.
 
-MCP araçları doğrudan görevin Codex oturumunda çalışır. Çok adımlı araçların bağlantısı görev boyunca korunur; sonuçları ve görselleri Codex'in kendi MCP işleyicisi modele iletir. ChatOid, Codex'in araç onaylarını gösterir. Görev bittiğinde veya durdurulduğunda bu oturumun yerel MCP süreçleri kapatılır.
+Use **Codex becerileri → Becerileri yükle** (Codex skills → Load skills) to view skills enabled for the selected workspace and agent profile. Select the skills you want, then choose **Planla** (Plan) or **Bu klasörde çalıştır** (Run in this folder). Selected skills are added to that task step.
 
-Görev onayında **Planla** seçeneği, Codex’in çalışma klasörünü salt okunur inceleyip sohbete bir plan göndermesini sağlar. Planı uygulamak için plan yanıtını alıntılayıp devam isteği gönder ve ajan uygulamasında **Bu klasörde çalıştır** seçeneğini kullan.
+Codex’s personal, system, and plugin skill folders are discovered automatically and used in place; they do not need to be copied. Use **Ek skill klasörleri → Skill klasörü ekle** (Additional skill folders → Add skill folder) to add other locations, then refresh the skill list in the task panel. Applicable project `AGENTS.md` and skill instructions are followed within the approved task and permission scope. Skill access does not provide a connection or login for any external service a skill requires; set those up separately.
 
-Çalışma klasörü bir Git deposuysa, görev onayındaki **Kod incelemesi** bölümünden kaydedilmemiş değişiklikleri, bir temel dalla farkları veya bir commit’i seçebilirsin. **İncelemeyi başlat** salt okunur Codex incelemesi yapar ve bulguları sohbete gönderir.
+When the operator asks, “Send a screenshot of the desktop,” Codex uses `chatoid_desktop_image`, which captures all connected displays in one shot without selecting a window. After local action approval, the image is attached to the task reply. No persistent capture session is opened; image resources are released immediately after capture.
 
-Normal mesajlar aynı sohbetin son görünür mesajlarıyla değerlendirilir. Ayrı görev oturumunda oluşturulan bir yanıtı alıntılarsan aynı yerel Codex geçmişiyle devam edilebilir. Geçici çalıştırmaların sohbet bağlamı ChatOid kayıtlarından alınır.
+Under **MCP bağlantıları** (MCP connections) in the task panel, view the MCP servers configured for Codex in the agent profile and the tools they provide. Enable **Bu görevde listedeki MCP araçlarını kullan** (Use listed MCP tools in this task) to grant the task access to those tools. Each call’s server, tool name, and JSON parameters are shown for approval in the agent panel. MCP servers run with their own configured permissions.
 
-Uzun bir göreve devam ederken **Önce Codex bağlamını sıkıştır** seçeneğini kullanabilirsin. Codex önceki bağlamı özetler ve yeni isteği aynı görev oturumunda çalıştırır.
+In the **Yeni MCP bağlantısı** (New MCP connection) form, add a server address or local program. Enter local program arguments one per line. **Bağlantıyı kaydet** (Save connection) saves it only to the agent’s private Codex profile and does not replace an existing connection with the same name. Then use **Bağlantıları ve araçları listele** (List connections and tools) to connect. The local program starts during this step. Other Codex settings are preserved.
 
-Codex kullanım verisi bildirdiğinde görev panelindeki **Token kullanımı** bölümünde oturum toplamı, girdi, önbellekten okunan girdi, çıktı ve düşünme tokenları görünür. Son model çağrısının kullanımı ayrıca gösterilir.
+For an OAuth-enabled MCP connection, **Tarayıcıda giriş yap** (Sign in in browser) opens Codex’s service sign-in flow. The connection list refreshes after sign-in succeeds. Credentials are saved to the agent’s separate Codex task profile.
 
-Bir görev yanıtını alıntılayıp **Ayrı bir kolda devam et** seçeneğini işaretlersen Codex, o yanıta kadarki geçmişi yeni bir oturuma kopyalar. Kolların her birinde ilerlemek için o kolun yanıtını alıntıla. Dallandırma, Codex turu kayıtlı görev yanıtlarında kullanılabilir.
+MCP tools run directly in the task’s Codex session. Connections for multi-step tools stay open for the task; Codex’s MCP handler sends their results and images to the model. ChatOid shows Codex tool approval prompts. Local MCP processes for this session close when the task finishes or is stopped.
 
-Görev sürerken başlangıç mesajını alıntıla ve `/yönlendir` ile yeni talimatı yaz. Başlangıç mesajının sağ tık menüsündeki **Görevi yönlendir** bunu hazırlar. Çalışan görevi eşleşmiş operatör yönlendirebilir. Codex talimatı kabul edince sohbet, yönlendirme mesajına alıntılı bir bildirim ekler. Pencere ve dosya paylaşımı onayları geçerliliğini korur.
+**Planla** (Plan) in the task approval panel lets Codex inspect the workspace read-only and send a plan to the chat. To apply the plan, quote the plan response, request continuation, and choose **Bu klasörde çalıştır** in the agent client.
 
-Başlangıç mesajının menüsünden **Görev durumu** ile ilerlemeyi sorabilir, **Görevi durdur** ile çalışan görevi durdurabilir veya henüz onaylanmamış görevi iptal edebilirsin. Başlangıç mesajını alıntılayarak `/durum` ve `/durdur` komutlarını da gönderebilirsin.
+If the workspace is a Git repository, use **Kod incelemesi** (Code review) in the task approval panel to review uncommitted changes, changes against a base branch, or a commit. **İncelemeyi başlat** (Start review) runs a read-only Codex review and sends the findings to the chat.
 
-Kesilen veya durdurulan görev için **Yeniden onaya al** seçeneğiyle aynı isteği tekrar hazırlayabilirsin. Model ve izinleri yeniden seçip görevi onayla. Önceki denemede dosyalarda yapılmış değişiklikler çalışma klasöründe bulunabilir.
+Normal messages are evaluated using the latest visible messages in the same chat. If you quote a response created in a separate task session, Codex can continue with that same local history. ChatOid provides the chat context for temporary runs.
 
-Yeni görevlerde Codex oturum kimliği iş bitmeden yerel hesaba kaydedilir. Kesinti sonrasında **Devamı onaya al**, kaydedilmiş görev geçmişiyle devamı hazırlar. Uygulama yeniden açılsa da bu geçmiş korunur; görev kendiliğinden yeniden çalışmaz. Ağ, web, MCP ve pencere izinleri yeniden seçilir. Önceki komutların dosyalarda yapmış olabileceği değişiklikleri kontrol ederek devam etmesi Codex'e bildirilir.
+For a long task, use **Önce Codex bağlamını sıkıştır** (Compact Codex context first). Codex summarizes the previous context and runs the new request in the same task session.
 
-Güncel hostta başlangıç mesajının altında canlı görev durumu görünür. Ajan çalışmaya başladığında, yerel onay ya da sohbet yanıtı beklediğinde ve görev bittiğinde bu satır güncellenir. Codex bir plan bildirdiyse tamamlanan adım sayısı da görünür.
+When Codex reports usage, the task panel’s **Token kullanımı** (Token usage) section shows session totals for input, cached input, output, and reasoning tokens. It also shows usage for the most recent model call.
 
-Codex bir ayrıntıya ihtiyaç duyduğunda bire bir sohbete **Codex görev sorusu** gönderip üç dakika cevap bekleyebilir. Soruyu alıntılayarak yazdığın metin aynı göreve iletilir. Pencere eylemleri ve dosya paylaşımı için yerel onay akışı geçerlidir.
+If you quote a task response and select **Ayrı bir kolda devam et** (Continue in a separate branch), Codex copies the history up to that response into a new session. Quote a response from each branch to continue work in it. Branching is available for saved Codex task responses.
 
-Codex bir dosya değişikliği bildirdiğinde **Dosya değişikliklerini incele** bölümü eklenen ve çıkarılan satırları gösterir. **Komut etkinliği** son komutları, çıktı önizlemelerini ve çıkış kodlarını gösterir. Tamamlanan görevlerin planı, komutları, dosya farkı ve token kullanımı yerel hesap verisine kaydedilir ve uygulama yeniden açıldığında görüntülenebilir. Sohbetteki **Görev durumu**, Codex bir plan bildirdiyse tamamlanan adım sayısını gösterir.
+While a task is running, quote the opening message and use `/yönlendir` (redirect) to enter new instructions. **Görevi yönlendir** (Redirect task) in the opening message’s context menu prepares this command. The paired operator can redirect the running task. When Codex accepts the instruction, the chat adds a quoted notification to the redirect message. Existing window and file-share approvals remain in effect.
 
-Bir görev mesajına dosya veya ekran görüntüsü ekleyebilirsin. Ajan sağ panelde ekin adını gösterir ve görev onayı verilene kadar eki indirmez. JPEG ve PNG görsel olarak, küçük UTF-8 dosyalar metin olarak Codex’e iletilir. Diğer dosyalar görev sırasında okunabilen geçici bir kopyayla sunulur.
+Use **Görev durumu** (Task status) in the opening message’s menu to ask for progress. Use **Görevi durdur** (Stop task) to stop a running task or cancel one that has not yet been approved. You can also quote the opening message and send `/durum` or `/durdur`.
 
-Yeni görevlerde «oluşturduğun dosyayı sohbete ekle» diyebilirsin. Codex’in seçtiği dosyanın adı, göreli yolu ve boyutu sağ panelde **Dosya paylaşımı** altında görünür. Dosyayı ayrıca onaylarsan görev tamamlandığında alıntılı yanıta eklenir. Güncel host 32 MiB’a kadar, ek destekleyen eski host 1 MiB’a kadar dosya kabul eder. Her görev yanıtı bir ek taşır.
+For an interrupted or stopped task, use **Yeniden onaya al** (Prepare for approval again) to prepare the same request again. Select the model and permissions, then approve the task. Files changed during the previous attempt may still be in the workspace.
 
-Linux’ta tam masaüstü görüntüleri sistemin etkileşimli XDG ekran görüntüsü portalı üzerinden alınır. Bu portal Wayland oturumlarında da kullanılabilir. Pencere seçimi ve etkileşimi, gerekli özellikleri sunan yerel X11 oturumlarında kullanılabilir.
+For a new task, ChatOid saves the Codex session ID to the local account before work begins. If interrupted, **Devamı onaya al** (Prepare continuation for approval) prepares a continuation using the saved task history. That history remains after the app is reopened; the task does not restart automatically. Network, web, MCP, and window permissions must be selected again. Codex is told to check for changes earlier commands may have made before continuing.
 
-Windows ve desteklenen X11 oturumlarında operatör görevi başlatmadan önce bu panelde bir pencere seçebilir. Pencere görüntüsü alma, tıklama, kaydırma ve metin yazma işlemleri ayrı ayrı yerel onay ister. Görüntü analizi onaylanırsa pencerenin görüntüsü Codex’e gönderilir. Pencere onayı, görüntünün sohbet eki olarak da gönderilip gönderilmeyeceğini gösterir. X11’de onaydan sonra seçilen pencereyi 12 saniye içinde öne getirmen gerekir. Görüntü ve koordinatlar pencerenin iç alanını temel alır. Metin girişi etkin klavye düzeninde eşlenebilen karakterleri destekler.
+On current hosts, live task status appears below the opening message. The line updates when the agent starts, waits for local approval or a chat reply, and finishes. If Codex reports a plan, the number of completed steps also appears.
 
-Yeni görevlerde Codex çalışırken ilk pencereyi veya başka bir pencereyi seçmeni isteyebilir. **Pencere araçları** bölümünde isteğin nedenini görür, açık pencerelerden birini seçer veya isteği reddedersin. Seçim görev boyunca geçerli olur. Her görüntü ve giriş eylemi ayrıca onay ister.
+Codex can send a **Codex görev sorusu** (Codex task question) in a one-to-one chat and wait up to three minutes for an answer. Quote the question and your reply is sent to the same task. Local approval is still required for window actions and file sharing.
 
-Codex ayrıca görünür düğme adlarını, öğe türlerini ve konumlarını okumak için izin isteyebilir. Parola alanları ve düzenlenebilir alanların içeriği okunmaz. Okunabilen öğeler, uygulamanın Windows erişilebilirlik arayüzüne veya Linux AT-SPI veriyoluna sunduğu bilgilere bağlıdır.
+When Codex reports a file change, **Dosya değişikliklerini incele** (Review file changes) shows added and removed lines. **Komut etkinliği** (Command activity) shows recent commands, output previews, and exit codes. Plans, commands, file diffs, and token usage for completed tasks are saved to local account data and remain available after reopening the app. **Görev durumu** in the chat shows completed plan steps when Codex reported a plan.
 
-Yeni görevlerde Codex, son onaylı okumada bulunan bir düğmeyi fareyi hareket ettirmeden çalıştırmayı isteyebilir. Onay kartında düğmenin adı gösterilir. Onay sırasında düğme değişirse önce pencerenin yeniden okunması gerekir.
+You can attach a file or screenshot to a task message. The agent shows the attachment name in the side panel and does not download it until the task is approved. JPEG and PNG files are sent to Codex as images; small UTF-8 files are sent as text. Other files are provided as temporary copies that can be read during the task.
 
-Yeni görevler sağ tık, çift tık ve klavyeyle gezinmeyi de destekler. Ajan Tab ile odak değiştirebilir, Enter ile odaktaki öğeyi seçebilir ve Ctrl+F veya Ctrl+S gibi uygulama içi kısayolları kullanabilir. Bu eylemler pencere odakta kaldığı sürece uygulanır. Onay kartı gönderilecek tuşu, kısayolu veya tıklama türünü gösterir.
+For a new task, you can ask Codex to “attach the file you created to the chat.” The side panel shows the selected file’s name, relative path, and size under **Dosya paylaşımı** (File sharing). If you approve the file separately, it is attached to the quoted reply when the task finishes. Current hosts accept files up to 32 MiB; older hosts that support attachments accept up to 1 MiB. Each task reply can include one attachment.
 
-Ajan seçili pencere içinde imleci bir öğenin üzerine götürebilir ve bir öğeyi sürükleyip bırakabilir. Sürükleme onayı başlangıç ve bitiş noktalarını gösterir. Yol başka bir pencere tarafından kapatılırsa işlem uygulanmaz.
+On Linux, full-desktop screenshots are captured through the system’s interactive XDG screenshot portal. This portal can also be used in Wayland sessions. Window selection and interaction are available in local X11 sessions that provide the required features.
 
-Görev onayında **Bu görevde web araştırmasına izin ver** seçeneğini işaretlersen ajan OpenAI’nin web arama aracını kullanabilir. Seçim yalnızca o görev için geçerlidir. Arama sorguları görev panelinde, kaynak bağlantıları sohbet yanıtında görünür.
+On Windows and supported X11 sessions, the operator can select a window in this panel before starting a task. Capturing a window image, clicking, scrolling, and typing each require separate local approval. If image analysis is approved, the window image is sent to Codex. The window approval prompt indicates whether the image will also be sent as a chat attachment. On X11, bring the selected window to the foreground within 12 seconds after approval. Images and coordinates refer to the window’s client area. Text input supports characters available in the active keyboard layout.
 
-**Bu görev için alt ajanlara iş devret** seçeneği, Codex'in yerel alt ajan araçlarını açar. Ana ajan, onaylı çalışma klasöründeki bağımsız alt işleri devredebilir ve sonuçlarını birleştirir. Aynı anda en fazla üç alt ajan çalışacak şekilde yapılandırılır. Görev panelindeki **Alt ajanlar** bölümü adları, kayıtlı model ve düşünme düzeyini ve çalışma durumunu gösterir. Bu bilgiler yerel görev raporunda korunur. Pencere işlemleri, soru sorma, dosya paylaşımı ve MCP çağrıları ana ajan üzerinden mevcut onaylarla yürütülür. Alt ajan seçimi her görev turunda yeniden yapılır; planlama ve Git incelemesinde açılmaz.
+During a new task, Codex may ask you to select an initial or different window. Under **Pencere araçları** (Window tools), review why it is needed, choose an open window, or reject the request. The selection remains valid for the task. Each image and input action still requires separate approval.
 
-**Çalışma komutları ağ erişimi kullanabilsin** seçeneği, çalıştırma görevinde paket indirme ve ağ isteklerine izin verir. Varsayılan olarak kapalıdır. Her devam adımında yeniden seçilir ve salt okunur planlama veya kod incelemesinde uygulanmaz.
+Codex may also ask permission to read visible button names, element types, and positions. Password fields and the contents of editable fields are not read. Available elements depend on the information the application exposes through the Windows accessibility interface or Linux AT-SPI bus.
 
-Bu seçim Codex'in yerel sandbox ağ politikasına iletilir. ChatOid, Windows görevleri için `elevated` sandbox türünü seçer. Codex'in sandbox kurulumu cihazda tamamlanmış olmalıdır; kurulum başarısızsa ChatOid daha zayıf bir sandbox'a geçmez. Windows'taki yerel testte bu sandbox'ta ağ izni kapalıyken de aynı cihazdaki HTTP sunucusuna erişilebildi. Kapalı seçim tam ağ yalıtımı garantisi vermez. İndirme testi ve bu sınırı ölçen ayrı tanılama testi `tests/acceptance.rs` içindedir.
+For a new task, Codex can ask to activate a button found in the latest approved read without moving the mouse. The approval card shows the button’s name. If the button changes before approval, the window must be read again first.
 
-İnsan parolası ve ajan özel anahtarı yerel cihazda kalır. Ajanın `.key` dosyası hesabın anahtarıdır. Sadece imzalı kişi kartını paylaş. Sohbet kayıtları hostta saklanır ve hostu çalıştıran kişi bu kayıtlara erişebilir. Codex sağlayıcısına gönderilen istek, ilgili sohbetin sınırlı bağlamını ve izinli dosya alıntılarını içerebilir.
+New tasks also support right-click, double-click, and keyboard navigation. The agent can use Tab to move focus, Enter to activate the focused item, and application shortcuts such as Ctrl+F or Ctrl+S. These actions work while the selected window remains focused. The approval card shows the key, shortcut, or click type to be sent.
 
-## Derleme ve test
+The agent can move the pointer over an element in the selected window and drag and drop an item. The drag approval shows the start and end points. The action is not applied if another window covers the path.
 
-Rust 1.89 veya üstü ile yerel bir C derleyicisi gerekir. Windows için MSVC kullan. Ubuntu 24.04’te pencere ve OpenGL bağımlılıkları için `libx11-dev`, `libxcb1-dev`, `libxkbcommon-dev`, `libwayland-dev` ve `libgl1-mesa-dev` paketlerini kur.
+Enable **Bu görevde web araştırmasına izin ver** (Allow web research in this task) in task approval to let the agent use OpenAI’s web search tool. This permission applies only to that task. Search queries appear in the task panel and source links appear in the chat response.
+
+**Bu görev için alt ajanlara iş devret** (Delegate work to subagents for this task) enables Codex’s local subagent tools. The main agent can delegate independent tasks in the approved workspace and combine their results. Up to three subagents can run at once. The task panel’s **Alt ajanlar** (Subagents) section shows names, configured models and reasoning levels, and status. This information is kept in the local task report. Window actions, questions, file shares, and MCP calls continue through the main agent under existing approvals. Subagent selection is made again for each task turn; it is not available for planning or Git review.
+
+**Çalışma komutları ağ erişimi kullanabilsin** (Allow work commands to use network access) lets commands download packages and make network requests during an execution task. It is off by default and must be selected again for each continuation. It does not apply to read-only planning or code review.
+
+This choice is passed to Codex’s local sandbox network policy. For Windows tasks, ChatOid selects the `elevated` sandbox type. Codex’s sandbox must already be installed on the device; if setup fails, ChatOid does not fall back to a weaker sandbox. In local Windows testing, the task could still access an HTTP server on the same device with network access disabled. The disabled option does not guarantee full network isolation. The download test and a separate diagnostic test of this limitation are in `tests/acceptance.rs`.
+
+Human passwords and agent private keys stay on the local device. The agent’s `.key` file is its account key. Share only the signed contact card. Chat history is stored on the host, and the person running the host can access it. Requests sent to the Codex provider may include limited context from the relevant chat and permitted file excerpts.
+
+## Build and test
+
+Rust 1.89 or newer and a local C compiler are required. Use MSVC on Windows. On Ubuntu 24.04, install these windowing and OpenGL dependencies: `libx11-dev`, `libxcb1-dev`, `libxkbcommon-dev`, `libwayland-dev`, and `libgl1-mesa-dev`.
 
 ```sh
 cargo build --release --locked --bins
@@ -134,13 +149,13 @@ cargo test --locked
 cargo test --locked --test acceptance real_codex_natural_address_and_workspace_read -- --ignored
 ```
 
-Son komut, oturum açılmış yerel Codex CLI ile gerçek model çağrısı yapar. Test verisi geçici bir klasörde oluşturulur. Pencereyi açmadan kimlik, HTTPS, ayrı grup onayı ve dosya incelemeli ajan yanıtını sınar.
+The last command makes a real model call through a signed-in local Codex CLI. Test data is created in a temporary directory. It checks identity, HTTPS, separate group approval, and an agent response that reviews files without opening a window.
 
-Ayrı deneme profilleri için her iki istemci de `--data-dir KLASÖR` kabul eder. Uygulamalar bunun altında ayrı `human` ve `agent` dizinleri kullanır.
+Both clients accept `--data-dir DIRECTORY` for separate test profiles. Each client uses its own `human` and `agent` directories under that path.
 
-## Sürüm arşivleri
+## Release archives
 
-Python 3.11 veya üstüyle mevcut platformu ve kaynak dosyalarını paketle.
+Use Python 3.11 or newer to package the current platform and source files.
 
 ```sh
 python tools/package.py windows
@@ -150,9 +165,9 @@ python tools/package.py manifest
 python tools/package.py verify
 ```
 
-`windows` ve `linux` komutları, o platformda üretilen `target/release` dosyalarını kullanır. Linux arşivi x86_64 Ubuntu 24.04 için `chatoid` ve `chatoid-agent` çalıştırılabilir dosyalarını içerir; Windows arşivi `.exe` dosyalarını içerir. Dağıtım dosyaları `chatoid-<sürüm>-windows-x64.zip`, `chatoid-<sürüm>-linux-x64.tar.gz` ve `chatoid-<sürüm>-source.zip` adlarını alır.
+The `windows` and `linux` commands use binaries built for that platform in `target/release`. The Linux archive contains `chatoid` and `chatoid-agent` executables for x86_64 Ubuntu 24.04; the Windows archive contains `.exe` files. Distribution files are named `chatoid-<version>-windows-x64.zip`, `chatoid-<version>-linux-x64.tar.gz`, and `chatoid-<version>-source.zip`.
 
-Linux arşivini açıp kurulum aracını çalıştırarak iki uygulama için menü başlatıcıları oluşturabilirsin:
+To create Linux menu launchers, extract the Linux archive and run its installer:
 
 ```sh
 tar -xzf chatoid-0.1.2-linux-x64.tar.gz
@@ -160,15 +175,15 @@ cd chatoid-0.1.2-linux-x64
 ./install-linux.py
 ```
 
-Kurulum kullanıcı hesabıyla yapılır; `sudo` gerekmez. İki çalıştırılabilir dosya, mutlak bir `XDG_BIN_HOME` ayarlıysa oraya, değilse `~/.local/bin` dizinine kopyalanır. Başlatıcılar ve SVG simgeleri mutlak `XDG_DATA_HOME` ayarlıysa onun altına, değilse `~/.local/share` dizinine kurulur. Arşivdeki simgeler uygulamanın insan ve ajan renklerini kullanır. Kurulum aracı Python 3 ister.
+Installation is per user and does not require `sudo`. The two executables are copied to the absolute `XDG_BIN_HOME` if it is set, or to `~/.local/bin` otherwise. Launchers and SVG icons are installed under the absolute `XDG_DATA_HOME` if set, or under `~/.local/share` otherwise. The archive’s icons use the app’s human and agent colors. The installer requires Python 3.
 
-İki platformun arşivlerini aynı `dist` dizininde birleştirip SHA-256 listesini oluştur. `verify`, listelenen arşivlerin sağlama toplamlarını, içeriklerini ve çalıştırılabilir dosyaların mimarisini denetler. GitHub Actions, `v0.1.0` gibi bir sürüm etiketi gönderildiğinde Windows ve Linux x86_64 hedeflerinde derler, test eder ve doğrulanmış dağıtım çıktısını saklar.
+Combine both platform archives in the same `dist` directory to create a SHA-256 manifest. `verify` checks listed archives’ checksums, contents, and executable architectures. When a version tag such as `v0.1.0` is pushed, GitHub Actions builds and tests Windows and Linux x86_64 targets and stores the verified distribution as a workflow artifact; it does not publish a GitHub Release.
 
-### Komut menüsü, döngüler ve hedefler
+### Command menu, loops, and goals
 
-Mesaj kutusunda `/` yazınca yalnızca `/loop` ve `/goal` seçenekleri, açıklama ve simgeleriyle açılır. Yukarı/aşağı ok ve Enter ile seçilebilir; Escape kapatır.
+Type `/` in the message box to open a menu containing only `/loop` and `/goal`, with descriptions and icons. Use the up/down arrows and Enter to select an item; press Escape to close the menu.
 
-- `/loop 1h <iş>`: işi her saatte bir çalıştırır. `10s`, `30m`, `1h`, `1d` veya `saatlik` kullanılabilir. `/loop list` kayıtları gösterir, `/loop stop <kimlik>` durdurur. Uygulama ve sohbet hostu açıkken çalışır; yeniden açılınca kaçırılan aralıklar topluca çalıştırılmaz.
-- `/goal <hedef>`: hedefe ulaşılana kadar ilerlemeyi kaydederek çalışır. `/goal status` durumunu gösterir; `/goal stop` durdurur, `/goal resume` devam ettirir. Tamamlanma kararı yapılandırılmış Codex araç sonucundan gelir. Üç ardışık ilerlemesiz denemede engellendi durumuna geçer.
+- `/loop 1h <iş>`: run a job every hour. Supported intervals include `10s`, `30m`, `1h`, `1d`, and `saatlik`. `/loop list` shows entries; `/loop stop <kimlik>` stops one. Loops run while the app and chat host are open. Missed intervals are not run all at once after a restart.
+- `/goal <hedef>`: work toward a goal while saving progress. `/goal status` shows its status; `/goal stop` stops it; `/goal resume` resumes it. Completion is determined from the structured result of Codex tools. Three consecutive attempts with no progress mark the goal as blocked.
 
-Döngü ve hedefler hesaba ve sohbete bağlıdır; başka bir kişi bunları yönetemez. Operatör, üyelik ve host bağlantısı her çalıştırmada tekrar doğrulanır.
+Loops and goals belong to an account and chat; other people cannot manage them. Membership and the host connection are revalidated for every run.

@@ -2,8 +2,11 @@
 
 import argparse
 import hashlib
+import os
+import subprocess
 import struct
 import tarfile
+import tempfile
 import tomllib
 from pathlib import Path
 from zipfile import ZIP_DEFLATED, ZipFile
@@ -14,6 +17,7 @@ VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text(encoding="utf-8"))["pack
 STEM = f"chatoid-{VERSION}"
 NAMES = {
     "windows": f"{STEM}-windows-x64.zip",
+    "windows-setup": f"{STEM}-windows-x64-setup.exe",
     "linux": f"{STEM}-linux-x64.tar.gz",
     "source": f"{STEM}-source.zip",
 }
@@ -33,6 +37,7 @@ def source_files():
     return sorted(ROOT.glob("src/**/*.rs")) + sorted(ROOT.glob("tests/*.rs")) + [
         ROOT / name
         for name in (*DOCS, "Cargo.toml", "Cargo.lock", "build.rs", ".gitignore", ".gitattributes", "tools/package.py",
+                     "tools/windows/WindowsSetup.cs", "tools/windows/Windows-Baslangic.txt",
                      "tools/install-linux.py", "tests/test_linux_installer.py", "assets/icons/chatoid.svg",
                      "assets/icons/chatoid-agent.svg", ".github/workflows/release.yml")
     ]
@@ -48,7 +53,57 @@ def check_binary(data, platform):
     raise ValueError(f"Unexpected architecture for {platform}")
 
 
+def windows_setup(out, binaries):
+    if os.name != "nt":
+        raise ValueError("Build the Windows setup on Windows")
+    compiler = Path(os.environ["WINDIR"]) / "Microsoft.NET/Framework64/v4.0.30319/csc.exe"
+    if not compiler.is_file():
+        raise FileNotFoundError("Windows .NET Framework 4.x C# compiler not found")
+    for name in BINARIES["windows"]:
+        check_binary((binaries / name).read_bytes(), "windows")
+
+    with tempfile.TemporaryDirectory(prefix="chatoid-setup-") as temp:
+        stage = Path(temp)
+        metadata = stage / "AssemblyInfo.cs"
+        metadata.write_text(
+            "using System.Reflection;\n"
+            '[assembly: AssemblyProduct("ChatOid")]\n'
+            f'[assembly: AssemblyVersion("{VERSION}")]\n'
+            f'[assembly: AssemblyFileVersion("{VERSION}")]\n',
+            encoding="utf-8",
+        )
+        command = [
+            str(compiler), "/nologo", "/target:winexe", "/platform:x64",
+            "/codepage:65001", "/optimize+",
+            "/reference:System.Windows.Forms.dll", "/reference:System.Drawing.dll",
+            "/reference:System.IO.Compression.dll",
+            "/reference:System.IO.Compression.FileSystem.dll",
+            "/reference:Microsoft.CSharp.dll",
+        ]
+        inputs = [str(ROOT / "tools/windows/WindowsSetup.cs"), str(metadata)]
+        uninstaller = stage / "ChatOid-Uninstall.exe"
+        subprocess.run([*command, "/define:UNINSTALL", f"/out:{uninstaller}", *inputs], check=True)
+        payload = stage / "payload.zip"
+        with ZipFile(payload, "w", ZIP_DEFLATED) as archive:
+            for name in BINARIES["windows"]:
+                archive.write(binaries / name, name)
+            archive.write(uninstaller, uninstaller.name)
+            archive.write(ROOT / "tools/windows/Windows-Baslangic.txt", "Windows-Baslangic.txt")
+            archive.write(ROOT / "LICENSE", "LICENSE")
+        setup = stage / NAMES["windows-setup"]
+        subprocess.run(
+            [*command, f"/out:{setup}", f"/resource:{payload},ChatOid.Payload", *inputs],
+            check=True,
+        )
+        destination = out / setup.name
+        # Publish the artifact only after compilation succeeds.
+        destination.write_bytes(setup.read_bytes())
+
+
 def package(platform, out, binaries):
+    if platform == "windows-setup":
+        windows_setup(out, binaries)
+        return
     archive = out / NAMES[platform]
     archive_root = NAMES[platform].removesuffix(".zip").removesuffix(".tar.gz")
     if platform == "source":
@@ -83,6 +138,9 @@ def package(platform, out, binaries):
 
 
 def inspect_archive(platform, path):
+    if platform == "windows-setup":
+        check_binary(path.read_bytes(), "windows")
+        return
     prefix = path.name.removesuffix(".zip").removesuffix(".tar.gz")
     if platform == "source":
         with ZipFile(path) as archive:
