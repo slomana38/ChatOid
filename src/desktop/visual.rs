@@ -1261,6 +1261,8 @@ pub enum Outline {
     Cross,
     Attachment,
     Emoji,
+    Slash,
+    SendUp,
 }
 
 fn outline(paint: &egui::Painter, icon: Outline, rect: Rect, ink: Color32) {
@@ -1428,6 +1430,242 @@ fn outline(paint: &egui::Painter, icon: Outline, rect: Rect, ink: Color32) {
             }
             trace(&[(0.34, 0.60), (0.43, 0.69), (0.57, 0.69), (0.66, 0.60)]);
         }
+        Outline::Slash => {
+            trace(&[(0.64, 0.19), (0.36, 0.81)]);
+        }
+        Outline::SendUp => {
+            let bold = Stroke::new((rect.width() * 0.105).max(1.5), ink);
+            paint.line_segment([at(0.50, 0.78), at(0.50, 0.22)], bold);
+            paint.add(Shape::line(
+                vec![at(0.26, 0.46), at(0.50, 0.22), at(0.74, 0.46)],
+                bold,
+            ));
+        }
+    }
+}
+
+pub const RAIL_WIDTH: f32 = 58.;
+
+pub fn nav_emblem(
+    ui: &mut Ui,
+    icon: Outline,
+    label: &str,
+    active: bool,
+    badge: usize,
+) -> egui::Response {
+    let colors = current(ui.ctx());
+    let (slot, response) = ui.allocate_exact_size(vec2(42., 42.), egui::Sense::click());
+    let hovered = response.hovered() || response.has_focus();
+    let paint = ui.painter();
+
+    if active {
+        paint.rect_filled(slot.expand(1.5), 13., colors.accent.gamma_multiply(0.10));
+        paint.rect_filled(slot, 11., colors.tint.gamma_multiply(0.88));
+        paint.rect_stroke(
+            slot,
+            11.,
+            Stroke::new(1_f32, colors.accent.gamma_multiply(0.58)),
+            egui::StrokeKind::Inside,
+        );
+        let bar = Rect::from_center_size(pos2(slot.left() - 4., slot.center().y), vec2(2.6, 18.));
+        paint.rect_filled(bar, 1.5, colors.accent);
+    } else if hovered {
+        paint.rect_filled(slot, 11., colors.raised);
+        paint.rect_stroke(
+            slot,
+            11.,
+            Stroke::new(1_f32, colors.border),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let ink = if active {
+        colors.accent
+    } else if hovered {
+        INK
+    } else {
+        MUTED
+    };
+    let glyph_rect = Rect::from_center_size(slot.center(), Vec2::splat(20.));
+    let at = |x: f32, y: f32| {
+        pos2(
+            glyph_rect.left() + glyph_rect.width() * x,
+            glyph_rect.top() + glyph_rect.height() * y,
+        )
+    };
+    let stroke = Stroke::new(1.55_f32, ink);
+    match icon {
+        Outline::Chat => {
+            let bubble = Rect::from_min_max(at(0.12, 0.16), at(0.88, 0.72));
+            paint.rect_stroke(bubble, 5., stroke, egui::StrokeKind::Inside);
+            paint.add(Shape::line(
+                vec![at(0.32, 0.72), at(0.22, 0.88), at(0.48, 0.72)],
+                stroke,
+            ));
+            paint.line_segment([at(0.31, 0.40), at(0.69, 0.40)], stroke);
+            paint.line_segment(
+                [at(0.31, 0.54), at(0.55, 0.54)],
+                Stroke::new(1.35_f32, ink.gamma_multiply(0.78)),
+            );
+        }
+        Outline::People => {
+            paint.circle_stroke(at(0.40, 0.34), 3.1, stroke);
+            paint.add(Shape::line(
+                vec![
+                    at(0.15, 0.82),
+                    at(0.20, 0.65),
+                    at(0.31, 0.57),
+                    at(0.49, 0.57),
+                    at(0.60, 0.65),
+                    at(0.65, 0.82),
+                ],
+                stroke,
+            ));
+            let sub = Stroke::new(1.35_f32, ink.gamma_multiply(0.78));
+            paint.circle_stroke(at(0.69, 0.37), 2.3, sub);
+            paint.add(Shape::line(
+                vec![at(0.65, 0.58), at(0.79, 0.64), at(0.86, 0.80)],
+                sub,
+            ));
+        }
+        Outline::Agent => {
+            paint.add(Shape::closed_line(
+                vec![
+                    at(0.50, 0.12),
+                    at(0.85, 0.31),
+                    at(0.85, 0.69),
+                    at(0.50, 0.88),
+                    at(0.15, 0.69),
+                    at(0.15, 0.31),
+                ],
+                stroke,
+            ));
+            paint.circle_filled(at(0.50, 0.50), 2.3, ink);
+            for (x, y) in [(0.50, 0.12), (0.85, 0.69), (0.15, 0.69)] {
+                paint.line_segment(
+                    [at(0.50, 0.50), at(x, y)],
+                    Stroke::new(1.15_f32, ink.gamma_multiply(0.65)),
+                );
+            }
+        }
+        Outline::Settings => {
+            for (y, knob) in [(0.27, 0.36), (0.50, 0.66), (0.73, 0.42)] {
+                paint.line_segment(
+                    [at(0.16, y), at(0.84, y)],
+                    Stroke::new(1.35_f32, ink.gamma_multiply(0.72)),
+                );
+                let center = at(knob, y);
+                paint.circle_filled(center, 2.6, if active { colors.tint } else { colors.base });
+                paint.circle_stroke(center, 2.6, stroke);
+            }
+        }
+        other => outline(paint, other, glyph_rect, ink),
+    }
+
+    if badge > 0 {
+        let dot = pos2(slot.right() - 7., slot.top() + 7.);
+        paint.circle_filled(dot, 4.3, colors.base);
+        paint.circle_filled(dot, 2.9, colors.accent);
+    }
+
+    let tooltip = if badge > 0 {
+        format!("{label} ({badge})")
+    } else {
+        label.to_owned()
+    };
+    response.widget_info(|| {
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, active, &tooltip)
+    });
+    response
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+        .on_hover_text(tooltip)
+}
+
+pub fn composer_icon_button(
+    ui: &mut Ui,
+    icon: Outline,
+    label: &str,
+    active: bool,
+) -> egui::Response {
+    let colors = current(ui.ctx());
+    let enabled = ui.is_enabled();
+    let (rect, response) = ui.allocate_exact_size(vec2(28., 28.), egui::Sense::click());
+    let paint = ui.painter();
+    if enabled && (active || response.hovered() || response.has_focus()) {
+        paint.rect_filled(rect, 14., if active { colors.tint } else { colors.raised });
+    }
+    if enabled && response.has_focus() {
+        paint.rect_stroke(
+            rect,
+            14.,
+            Stroke::new(1_f32, colors.accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    let ink = if !enabled {
+        MUTED.gamma_multiply(0.45)
+    } else if active || response.hovered() {
+        colors.accent
+    } else {
+        MUTED
+    };
+    outline(
+        paint,
+        icon,
+        Rect::from_center_size(rect.center(), Vec2::splat(16.)),
+        ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, label));
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text(label)
+    } else {
+        response
+    }
+}
+
+pub fn composer_send_button(ui: &mut Ui, ready: bool) -> egui::Response {
+    let colors = current(ui.ctx());
+    let enabled = ui.is_enabled() && ready;
+    let sense = if enabled {
+        egui::Sense::click()
+    } else {
+        egui::Sense::hover()
+    };
+    let (rect, response) = ui.allocate_exact_size(vec2(30., 30.), sense);
+    let paint = ui.painter();
+    let fill = if enabled {
+        if response.hovered() {
+            colors.accent.gamma_multiply(0.88)
+        } else {
+            colors.accent
+        }
+    } else {
+        colors.raised
+    };
+    let ink = if enabled {
+        colors.base
+    } else {
+        MUTED.gamma_multiply(0.45)
+    };
+    paint.circle_filled(rect.center(), 15., fill);
+    if enabled && response.has_focus() {
+        paint.circle_stroke(rect.center(), 15., Stroke::new(1.2_f32, INK));
+    }
+    outline(
+        paint,
+        Outline::SendUp,
+        Rect::from_center_size(rect.center(), Vec2::splat(16.)),
+        ink,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, enabled, "Gönder"));
+    if enabled {
+        response
+            .on_hover_cursor(egui::CursorIcon::PointingHand)
+            .on_hover_text("Gönder")
+    } else {
+        response
     }
 }
 
@@ -1544,13 +1782,6 @@ pub fn avatar_option(ui: &mut Ui, index: usize, selected: bool) -> egui::Respons
         }
     }
     response.on_hover_text(format!("Avatar {}", index + 1))
-}
-
-pub fn composer_popup(ui: &mut Ui, icon: Outline, label: &str, contents: impl FnOnce(&mut Ui)) {
-    let button = work_tab(ui, icon, label, false);
-    if ui.is_enabled() {
-        egui::Popup::menu(&button).show(contents);
-    }
 }
 
 pub fn composer_button(ui: &mut Ui, icon: Outline, label: &str, active: bool) -> egui::Response {

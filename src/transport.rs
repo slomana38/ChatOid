@@ -110,6 +110,12 @@ impl Drop for RunningHost {
     }
 }
 
+pub fn ensure_pin(directory: &Path) -> Result<String> {
+    fs::create_dir_all(directory)?;
+    let material = Material::open(&directory.join("host.key"))?;
+    pin(&material.cert)
+}
+
 pub fn start(directory: &Path, bind: SocketAddr, owner: &Identity) -> Result<RunningHost> {
     ensure!(
         allowed_ip(bind.ip()),

@@ -172,8 +172,11 @@ pub struct Local {
     pub grants: Vec<Grant>,
     pub operator: Option<Card>,
     pub tickets: BTreeMap<Uuid, Ticket>,
+    pub own_pin: Option<String>,
     pub bind: Option<SocketAddr>,
     pub tailscale_only: bool,
+    pub host_autostart: Option<bool>,
+    pub saved_hosts: BTreeMap<String, HostAddress>,
     #[serde(skip)]
     pub vpn_issue: Option<String>,
     pub settings: Settings,
@@ -291,6 +294,52 @@ impl Local {
         self.pending_group_decisions
             .iter()
             .any(|(_, request)| request.terms.data.id == id)
+    }
+
+    pub fn peer_host(&self, peer: &str) -> Option<&HostAddress> {
+        self.saved_hosts.get(peer).or_else(|| {
+            self.hosts.values().find_map(|link| {
+                let owns_room = link
+                    .rooms
+                    .iter()
+                    .any(|room| !room.closed && room.owner == peer);
+                let owns_request = link.requests.iter().any(|req| {
+                    req.terms.data.from == peer && req.terms.data.host == link.address.pin
+                });
+                (owns_room || owns_request).then_some(&link.address)
+            })
+        })
+    }
+
+    pub fn host_owner(&self, pin: &str, own_id: &str) -> Option<&Card> {
+        if let Some((peer, _)) = self
+            .saved_hosts
+            .iter()
+            .find(|(peer, addr)| *peer != own_id && addr.pin == pin)
+            && let Some(card) = self.contacts.get(peer)
+        {
+            return Some(card);
+        }
+        let link = self.hosts.get(pin)?;
+        link.rooms
+            .iter()
+            .find_map(|room| {
+                (room.owner != own_id)
+                    .then(|| {
+                        self.contacts.get(&room.owner).or_else(|| {
+                            room.members
+                                .iter()
+                                .find(|member| member.data.key == room.owner)
+                        })
+                    })
+                    .flatten()
+            })
+            .or_else(|| {
+                link.requests.iter().find_map(|req| {
+                    (req.terms.data.from != own_id && req.terms.data.host == pin)
+                        .then_some(&req.from)
+                })
+            })
     }
 }
 
@@ -420,6 +469,11 @@ pub enum Command {
     Pair(String),
     Offer(Card),
     OfferContact(Signed<ContactRoute>),
+    SaveContactHost(Signed<ContactRoute>),
+    SavePeerHost {
+        peer: String,
+        code: String,
+    },
     ShareContact,
     EndFriendship(Selection),
     CreateGroup {
@@ -768,12 +822,17 @@ impl Worker {
                 };
             }
         }
-        if self.local.tailscale_only {
-            self.maintain_tailscale();
-        } else if let Some(bind) = self.local.bind
-            && let Err(error) = self.start(bind)
-        {
-            self.notice = Some(format!("Sohbet bağlantısı açılamadı. {error}"));
+        if self.local.own_pin.is_none() {
+            self.local.own_pin = transport::ensure_pin(&self.dir).ok();
+        }
+        if self.local.host_autostart.unwrap_or(true) {
+            if self.local.tailscale_only {
+                self.maintain_tailscale();
+            } else if let Some(bind) = self.local.bind
+                && let Err(error) = self.start(bind)
+            {
+                self.notice = Some(format!("Sohbet bağlantısı açılamadı. {error}"));
+            }
         }
         if !self.publish(&output) {
             return;
@@ -902,8 +961,24 @@ impl Worker {
         let running = transport::start(&self.dir, bind, &self.identity)?;
         self.add_link(running.address.clone())?;
         self.retry_after.remove(&running.address.pin);
+        self.local.own_pin = Some(running.address.pin.clone());
         self.local.bind = Some(running.address.socket);
+        self.local.host_autostart = Some(true);
         self.running = Some(running);
+        Ok(())
+    }
+
+    fn ensure_saved_host_running(&mut self) -> Result<()> {
+        if self.running.is_some() {
+            return Ok(());
+        }
+        if let Some(bind) = self.local.bind {
+            if self.local.tailscale_only {
+                self.connect_network(BindTarget::Tailscale(bind.port()))?;
+            } else {
+                self.start(bind)?;
+            }
+        }
         Ok(())
     }
 
@@ -917,6 +992,7 @@ impl Worker {
             let _ = self.flush(&pin);
         }
         self.local.tailscale_only = tailscale;
+        self.local.host_autostart = Some(true);
         self.local.vpn_issue = None;
         if tailscale {
             self.notice = Some("Özel VPN üzerinden sohbetler açık.".into());
@@ -925,6 +1001,9 @@ impl Worker {
     }
 
     fn maintain_tailscale(&mut self) {
+        if !self.local.host_autostart.unwrap_or(true) {
+            return;
+        }
         let Some(bind) = self.local.bind.filter(|_| self.local.tailscale_only) else {
             return;
         };
@@ -1002,9 +1081,14 @@ impl Worker {
         let entry = self
             .local
             .hosts
-            .entry(key)
+            .entry(key.clone())
             .or_insert_with(|| Link::new(address.clone()));
-        entry.address = address;
+        entry.address = address.clone();
+        for saved in self.local.saved_hosts.values_mut() {
+            if saved.pin == key {
+                saved.socket = address.socket;
+            }
+        }
         Ok(())
     }
 
@@ -1164,6 +1248,19 @@ impl Worker {
         link.certificate_rejected = false;
         link.error.clear();
         link.last_connected = Some(now());
+        let link_address = link.address.clone();
+        let room_owners: Vec<_> = link
+            .rooms
+            .iter()
+            .filter(|room| !room.closed && room.owner != self.identity.id())
+            .map(|room| room.owner.clone())
+            .collect();
+        let request_owners: Vec<_> = link
+            .requests
+            .iter()
+            .filter(|req| req.terms.data.from != self.identity.id() && req.terms.data.host == pin)
+            .map(|req| req.terms.data.from.clone())
+            .collect();
         for request in &link.requests {
             for card in [&request.from, &request.to] {
                 if card.data.key != self.identity.id() {
@@ -1172,6 +1269,9 @@ impl Worker {
                         .insert(card.data.key.clone(), card.clone());
                 }
             }
+        }
+        for owner in room_owners.into_iter().chain(request_owners) {
+            self.local.saved_hosts.insert(owner, link_address.clone());
         }
         if let Some((actor, digest)) = missing_photo
             && let Ok(photo) = self.call::<AvatarPhoto>(
@@ -2056,10 +2156,14 @@ impl Worker {
             self.local.grants.push(grant.clone());
         }
         self.local.opened_invites.insert(ticket.id);
+        let from_key = request.from.data.key.clone();
+        if from_key != self.identity.id() && request.terms.data.host == ticket.host.pin {
+            self.local
+                .saved_hosts
+                .insert(from_key.clone(), ticket.host.clone());
+        }
         self.local.tickets.insert(ticket.id, ticket);
-        self.local
-            .contacts
-            .insert(request.from.data.key.clone(), request.from);
+        self.local.contacts.insert(from_key, request.from);
         self.refresh(&pin)
     }
 
@@ -2456,8 +2560,7 @@ impl Worker {
                 {
                     link.online = false;
                 }
-                self.local.bind = None;
-                self.local.tailscale_only = false;
+                self.local.host_autostart = Some(false);
                 self.local.vpn_issue = None;
             }
             Command::Import(code) if code.trim().starts_with("chatoid:card:") => {
@@ -2467,11 +2570,20 @@ impl Worker {
                 self.notice = Some(format!("{} kişilere eklendi.", card.data.name));
                 self.local.contacts.insert(card.data.key.clone(), card);
             }
+            Command::Import(code) if code.trim().starts_with("chatoid:contact:") => {
+                let route: Signed<ContactRoute> = unpack("contact", &code)?;
+                self.execute(Command::SaveContactHost(route))?;
+            }
             Command::Import(code) if code.trim().starts_with("chatoid:host:") => {
                 let address: HostAddress = unpack("host", &code)?;
                 let mut connection = Connection::new(address.clone())?;
                 let pin = address.pin.clone();
                 let known = self.local.hosts.get(&pin);
+                let saved_peer = self
+                    .local
+                    .saved_hosts
+                    .values()
+                    .any(|saved| saved.pin == pin);
                 let sync: Sync = connection.call(
                     &self.identity,
                     Action::Sync {
@@ -2482,10 +2594,13 @@ impl Worker {
                     },
                 )?;
                 ensure!(
-                    known.is_some() || !sync.rooms.is_empty() || !sync.requests.is_empty(),
-                    "Bu hostta bu hesaba ait kayıt yok. İlk bağlantı için davet kodu gerekli."
+                    known.is_some()
+                        || saved_peer
+                        || !sync.rooms.is_empty()
+                        || !sync.requests.is_empty(),
+                    "Bu hostta bu hesaba ait kayıt yok. Önce kişiden davet iste veya kişi sekmesinden o kişiye özel kaydet."
                 );
-                let was_known = known.is_some();
+                let was_known = known.is_some() || saved_peer;
                 self.add_link(address)?;
                 self.connections.insert(pin.clone(), connection);
                 self.refresh(&pin)?;
@@ -2513,7 +2628,19 @@ impl Worker {
                         !self.local.tailscale_only,
                         "Önce Tailscale bağlantısını aç veya Bağlantılar’dan bu cihazı seç."
                     );
-                    self.start("127.0.0.1:0".parse()?)?;
+                    let default_port = if self.identity.card.data.role == Role::Human {
+                        47821
+                    } else {
+                        47822
+                    };
+                    let preferred = self
+                        .local
+                        .bind
+                        .filter(|addr| addr.ip().is_loopback())
+                        .unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], default_port)));
+                    if self.start(preferred).is_err() {
+                        self.start("127.0.0.1:0".parse()?)?;
+                    }
                 }
                 self.offer(card, None)?;
             }
@@ -2603,7 +2730,63 @@ impl Worker {
                 }
             }
             Command::Offer(card) => {
+                self.ensure_saved_host_running()?;
                 self.offer(card, None)?;
+            }
+            Command::SaveContactHost(route) => {
+                ContactRoute::validate(&route)?;
+                ensure!(
+                    route.data.card.data.key != self.identity.id(),
+                    "Bu senin kişi bağlantın"
+                );
+                let key = route.data.card.data.key.clone();
+                let name = route.data.card.data.name.clone();
+                let host = route.data.host.clone();
+                self.local.contacts.insert(key.clone(), route.data.card);
+                self.local.saved_hosts.insert(key, host.clone());
+                self.add_link(host.clone())?;
+                self.retry_after.remove(&host.pin);
+                self.notice = Some(format!(
+                    "{name} ve kişiye özel host adresi ({}) kaydedildi.",
+                    host.socket
+                ));
+            }
+            Command::SavePeerHost { peer, code } => {
+                ensure!(
+                    peer != self.identity.id() && self.local.contacts.contains_key(&peer),
+                    "Önce kişiyi ekle"
+                );
+                let code = code.trim();
+                let address = if code.starts_with("chatoid:contact:") {
+                    let route: Signed<ContactRoute> = unpack("contact", code)?;
+                    ContactRoute::validate(&route)?;
+                    ensure!(
+                        route.data.card.data.key == peer,
+                        "Bu bağlantı seçilen kişiye ait değil"
+                    );
+                    route.data.host
+                } else if code.starts_with("chatoid:invite:") {
+                    let ticket: Ticket = unpack("invite", code)?;
+                    let host = ticket.host.clone();
+                    self.redeem(ticket)?;
+                    self.local.saved_hosts.insert(peer, host.clone());
+                    self.notice = Some(format!(
+                        "Davet açıldı ve host adresi ({}) kaydedildi.",
+                        host.socket
+                    ));
+                    return Ok(());
+                } else {
+                    let host: HostAddress = unpack("host", code)?;
+                    host.check()?;
+                    host
+                };
+                self.local.saved_hosts.insert(peer, address.clone());
+                self.add_link(address.clone())?;
+                self.retry_after.remove(&address.pin);
+                self.notice = Some(format!(
+                    "Kişiye özel host adresi ({}) kaydedildi.",
+                    address.socket
+                ));
             }
             Command::OfferContact(route) => {
                 ContactRoute::validate(&route)?;
@@ -2611,17 +2794,23 @@ impl Worker {
                     route.data.card.data.key != self.identity.id(),
                     "Kendi hesabına istek gönderemezsin"
                 );
+                self.ensure_saved_host_running()?;
+                let peer_key = route.data.card.data.key.clone();
+                self.local
+                    .contacts
+                    .insert(peer_key.clone(), route.data.card.clone());
+                self.local
+                    .saved_hosts
+                    .insert(peer_key.clone(), route.data.host.clone());
                 ensure!(
-                    !self
-                        .local
-                        .already_requested(self.identity.id(), &route.data.card.data.key),
+                    !self.local.already_requested(self.identity.id(), &peer_key),
                     "Bu hesapla zaten bir sohbet veya istek var"
                 );
                 if !self
                     .local
                     .pending_contacts
                     .iter()
-                    .any(|item| item.data.card.data.key == route.data.card.data.key)
+                    .any(|item| item.data.card.data.key == peer_key)
                 {
                     self.local.pending_contacts.push(route);
                 }
@@ -2635,12 +2824,16 @@ impl Worker {
                 );
             }
             Command::ShareContact => {
-                let host = self
-                    .running
-                    .as_ref()
-                    .context("Bağlantımı paylaşmak için önce bu cihazda hostu aç")?
-                    .address
-                    .clone();
+                self.ensure_saved_host_running()?;
+                let host = if let Some(running) = &self.running {
+                    running.address.clone()
+                } else if let (Some(socket), Some(pin)) =
+                    (self.local.bind, self.local.own_pin.clone())
+                {
+                    HostAddress { socket, pin }
+                } else {
+                    anyhow::bail!("Bağlantımı paylaşmak için önce bu cihazda sabit hostu aç");
+                };
                 let local = host.socket.ip().is_loopback();
                 let route = self.identity.sign(
                     "contact-route",
@@ -2655,7 +2848,7 @@ impl Worker {
                     if local {
                         "Bağlantı kopyalandı · Bu cihazda kullanılır."
                     } else {
-                        "Kişi bağlantısı kopyalandı."
+                        "Kişiye özel sabit host bağlantın kopyalandı."
                     }
                     .into(),
                 );
@@ -2667,10 +2860,12 @@ impl Worker {
                 self.notice = Some("Arkadaşlığı kaldırma bekliyor.".into());
             }
             Command::CreateGroup { id, name, bind } => {
-                if self.running.is_none()
-                    && let Some(bind) = bind
-                {
-                    self.connect_network(bind)?;
+                if self.running.is_none() {
+                    if let Some(bind) = bind {
+                        self.connect_network(bind)?;
+                    } else {
+                        self.ensure_saved_host_running()?;
+                    }
                 }
                 self.create_group(id, name)?;
             }
