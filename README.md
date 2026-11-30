@@ -1,6 +1,6 @@
-# ChatOid 0.1.3-alpha.2
+# ChatOid 0.1.3
 
-**[Download stable ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip)
+**[Download stable ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.3/chatoid-0.1.3-windows-x64.zip)
 
 The setup executable is unsigned, so Windows may show a security warning.
 
@@ -10,18 +10,18 @@ The Windows 11 build is maintained on this `main` branch. For the Linux port and
 
 ## Windows: download, install, and build from source
 
-**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [v0.1.2 offline setup fallback (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [v0.1.2 stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64.zip) · [All v0.1.2 stable release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.2).
+**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [v0.1.2 offline setup fallback (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [v0.1.3 stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.3/chatoid-0.1.3-windows-x64.zip) · [All v0.1.3 stable release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.3).
 
 The online wizard downloads the latest stable Windows ZIP and its SHA-256 file from GitHub, verifies the checksum, and displays ChatOid's MIT license. The v0.1.2 setup remains an offline installer at its versioned link. Stable releases also include the versioned `chatoid-<version>-windows-x64-setup.exe` name and portable `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
 
-**Build the local 0.1.3-alpha.2 portable ZIP:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
+**Build the local 0.1.3 portable ZIP:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
 ```powershell
 cargo build --release --locked --bins
 python tools/package.py windows
 ```
 
-The archive is written to `dist/chatoid-0.1.3-alpha.2-windows-x64.zip`.
+The archive is written to `dist/chatoid-0.1.3-windows-x64.zip`.
 
 **Build a stable Windows setup package from source:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
@@ -187,8 +187,8 @@ The `windows` and `linux` commands use binaries built for that platform in `targ
 To create Linux menu launchers, extract the Linux archive and run its installer:
 
 ```sh
-tar -xzf chatoid-0.1.2-linux-x64.tar.gz
-cd chatoid-0.1.2-linux-x64
+tar -xzf chatoid-0.1.3-linux-x64.tar.gz
+cd chatoid-0.1.3-linux-x64
 ./install-linux.py
 ```
 
