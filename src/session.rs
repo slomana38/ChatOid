@@ -697,6 +697,15 @@ impl Session {
         })
     }
 
+    #[cfg(test)]
+    pub fn for_test(send: mpsc::Sender<Command>, receive: mpsc::Receiver<View>) -> Self {
+        Self {
+            send,
+            receive,
+            transfers: Arc::new(Mutex::new(Transfers::default())),
+        }
+    }
+
     pub fn transfer_progress(&self, id: Uuid) -> Option<(usize, usize)> {
         self.transfers.lock().ok()?.progress.get(&id).copied()
     }
@@ -902,6 +911,11 @@ impl Worker {
         let bind = target.resolve()?;
         let tailscale = matches!(target, BindTarget::Tailscale(_));
         self.change_connection(bind)?;
+        if let Some(pin) = self.running.as_ref().map(|host| host.address.pin.clone())
+            && self.refresh(&pin).is_ok()
+        {
+            let _ = self.flush(&pin);
+        }
         self.local.tailscale_only = tailscale;
         self.local.vpn_issue = None;
         if tailscale {
@@ -2437,7 +2451,11 @@ impl Worker {
                 }
             }
             Command::Stop => {
-                self.running.take();
+                if let Some(running) = self.running.take()
+                    && let Some(link) = self.local.hosts.get_mut(&running.address.pin)
+                {
+                    link.online = false;
+                }
                 self.local.bind = None;
                 self.local.tailscale_only = false;
                 self.local.vpn_issue = None;

@@ -1548,7 +1548,9 @@ pub fn avatar_option(ui: &mut Ui, index: usize, selected: bool) -> egui::Respons
 
 pub fn composer_popup(ui: &mut Ui, icon: Outline, label: &str, contents: impl FnOnce(&mut Ui)) {
     let button = work_tab(ui, icon, label, false);
-    egui::Popup::menu(&button).show(contents);
+    if ui.is_enabled() {
+        egui::Popup::menu(&button).show(contents);
+    }
 }
 
 pub fn composer_button(ui: &mut Ui, icon: Outline, label: &str, active: bool) -> egui::Response {
@@ -1592,20 +1594,27 @@ pub fn label_icon(ui: &mut Ui, icon: Outline, text: RichText) {
 
 pub fn work_tab(ui: &mut Ui, icon: Outline, label: &str, selected: bool) -> egui::Response {
     let colors = current(ui.ctx());
-    let ink = if selected { colors.accent } else { MUTED };
+    let enabled = ui.is_enabled();
+    let ink = if !enabled {
+        MUTED.gamma_multiply(0.55)
+    } else if selected {
+        colors.accent
+    } else {
+        MUTED
+    };
     let text = ui
         .painter()
         .layout_no_wrap(label.to_owned(), FontId::proportional(13.), ink);
     let (rect, response) =
         ui.allocate_exact_size(vec2(text.size().x + 44., 35.), egui::Sense::click());
     response.widget_info(|| {
-        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, label)
+        egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, enabled, selected, label)
     });
     let paint = ui.painter();
-    if selected || response.hovered() {
+    if enabled && (selected || response.hovered()) {
         paint.rect_filled(rect, 8., if selected { colors.tint } else { colors.raised });
     }
-    if response.has_focus() {
+    if enabled && response.has_focus() {
         paint.rect_stroke(
             rect,
             8.,
@@ -1621,7 +1630,11 @@ pub fn work_tab(ui: &mut Ui, icon: Outline, label: &str, selected: bool) -> egui
     );
     let y = rect.center().y - text.size().y / 2.;
     paint.galley(pos2(rect.left() + 34., y), text, ink);
-    response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    if enabled {
+        response.on_hover_cursor(egui::CursorIcon::PointingHand)
+    } else {
+        response
+    }
 }
 
 pub fn page_heading(ui: &mut Ui, icon: Outline, title: &str, detail: &str) {
@@ -1682,6 +1695,114 @@ pub fn emblem(ui: &mut Ui, icon: Outline) {
         Rect::from_center_size(center, Vec2::splat(33.)),
         colors.accent,
     );
+}
+
+pub fn offline_curtain(ui: &mut Ui, detail: Option<&str>) -> bool {
+    let rect = ui.available_rect_before_wrap();
+    if !rect.is_positive() {
+        return false;
+    }
+    let colors = current(ui.ctx());
+    let paint = ui.painter_at(rect);
+    let max_bubble = (rect.width() * 0.56).clamp(72., 260.);
+    let mut y = rect.top() + 18.;
+    for (mine, width_ratio, height) in [
+        (false, 0.72, 34.),
+        (true, 0.54, 30.),
+        (false, 0.88, 50.),
+        (true, 0.68, 38.),
+        (false, 0.48, 30.),
+        (true, 0.78, 44.),
+    ] {
+        if y + height > rect.bottom() - 10. {
+            break;
+        }
+        let bubble_width = (max_bubble * width_ratio)
+            .max(60.)
+            .min((rect.width() - 32.).max(40.));
+        let x = if mine {
+            (rect.right() - 18. - bubble_width).max(rect.left() + 14.)
+        } else {
+            rect.left() + 18.
+        };
+        let bubble = Rect::from_min_size(pos2(x, y), vec2(bubble_width, height));
+        let base = if mine { colors.tint } else { colors.raised };
+        for (expand, radius, alpha) in [
+            (10., 20., 0.12),
+            (6., 17., 0.18),
+            (2.5, 14., 0.28),
+            (0., 12., 0.42),
+        ] {
+            paint.rect_filled(bubble.expand(expand), radius, base.gamma_multiply(alpha));
+        }
+        let line_a = Rect::from_min_size(
+            bubble.left_top() + vec2(12., 10.),
+            vec2((bubble_width - 28.).max(18.), 7.),
+        );
+        paint.rect_filled(line_a, 4., INK.gamma_multiply(0.08));
+        if height > 40. {
+            let line_b = Rect::from_min_size(
+                bubble.left_top() + vec2(12., 23.),
+                vec2(((bubble_width - 52.) * 0.75).max(16.), 7.),
+            );
+            paint.rect_filled(line_b, 4., INK.gamma_multiply(0.06));
+        }
+        y += height + 13.;
+    }
+    paint.rect_filled(rect, 0., Color32::from_black_alpha(178));
+
+    let card_width = (rect.width() - 28.).clamp(180., 348.);
+    let estimated_height = if detail.is_some() { 188. } else { 152. };
+    let top_space = ((rect.height() - estimated_height) * 0.5).max(8.);
+    ui.scope_builder(
+        egui::UiBuilder::new()
+            .max_rect(rect)
+            .layout(egui::Layout::top_down(egui::Align::Center)),
+        |ui| {
+            ui.add_space(top_space);
+            egui::Frame::new()
+                .fill(colors.panel.gamma_multiply(0.96))
+                .stroke(Stroke::new(1_f32, colors.border))
+                .corner_radius(16)
+                .inner_margin(egui::Margin::symmetric(20, 18))
+                .show(ui, |ui| {
+                    ui.set_width((card_width - 40.).max(120.));
+                    ui.vertical_centered(|ui| {
+                        let (badge, _) =
+                            ui.allocate_exact_size(Vec2::splat(38.), egui::Sense::hover());
+                        ui.painter().rect_filled(badge, 11., colors.tint);
+                        outline(
+                            ui.painter(),
+                            Outline::Host,
+                            Rect::from_center_size(badge.center(), Vec2::splat(21.)),
+                            colors.accent,
+                        );
+                        ui.add_space(8.);
+                        ui.add(
+                            egui::Label::new(
+                                RichText::new("Bu sohbeti çalıştıran cihaz şu anda çevrimdışı.")
+                                    .size(14.5)
+                                    .strong()
+                                    .color(INK),
+                            )
+                            .wrap(),
+                        );
+                        if let Some(detail) = detail {
+                            ui.add_space(4.);
+                            ui.add(
+                                egui::Label::new(RichText::new(detail).size(12.).color(MUTED))
+                                    .wrap(),
+                            );
+                        }
+                        ui.add_space(10.);
+                        ui.add(primary(ui, "Bağlantıyı kontrol et")).clicked()
+                    })
+                    .inner
+                })
+                .inner
+        },
+    )
+    .inner
 }
 
 pub fn status(ui: &mut Ui, label: &str, active: bool) {

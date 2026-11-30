@@ -226,6 +226,7 @@ struct App {
     device_preview: Option<crate::protocol::DeviceSummary>,
     attachment: Option<PathBuf>,
     viewer: image_viewer::Viewer,
+    viewer_source: Option<(Selection, i64)>,
     profile_card: Option<Card>,
     message_details: Option<(Selection, i64)>,
     reply: Option<(i64, String, String)>,
@@ -317,6 +318,7 @@ impl App {
             device_preview: None,
             attachment: None,
             viewer: image_viewer::Viewer::default(),
+            viewer_source: None,
             profile_card: None,
             message_details: None,
             reply: None,
@@ -433,6 +435,7 @@ impl App {
     fn open_identity(&mut self, identity: Identity) -> Result<()> {
         self.pending_clear = None;
         self.viewer.close();
+        self.viewer_source = None;
         image_viewer::reset_cache_scope();
         self.session = Some(Session::new(
             self.profile_root().join("profiles"),
@@ -608,6 +611,7 @@ impl App {
                 })
             });
             self.view = Some(view);
+            self.close_offline_overlays();
             if let Some(selection) = new_group {
                 self.pending_group = None;
                 self.group_name.clear();
@@ -615,6 +619,40 @@ impl App {
                 self.open_chat(selection);
                 self.invite = true;
             }
+        }
+    }
+
+    fn message_accessible(&self, selection: &Selection, seq: i64) -> bool {
+        self.view
+            .as_ref()
+            .and_then(|view| view.local.hosts.get(&selection.host))
+            .is_some_and(|link| {
+                link.online
+                    && link.is_visible(selection.room, seq)
+                    && link
+                        .messages
+                        .get(&seq)
+                        .is_some_and(|message| message.room == selection.room && !message.withdrawn)
+            })
+    }
+
+    fn close_offline_overlays(&mut self) {
+        if self
+            .message_details
+            .as_ref()
+            .is_some_and(|(selection, seq)| !self.message_accessible(selection, *seq))
+        {
+            self.message_details = None;
+        }
+        if !self.viewer.is_open() {
+            self.viewer_source = None;
+        } else if self
+            .viewer_source
+            .as_ref()
+            .is_some_and(|(selection, seq)| !self.message_accessible(selection, *seq))
+        {
+            self.viewer.close();
+            self.viewer_source = None;
         }
     }
 
@@ -2030,19 +2068,21 @@ impl App {
                                     unread,
                                     targeted,
                                     host.last(room.id).map(|m| {
-                                        let body = m
-                                            .attachment
-                                            .as_ref()
-                                            .filter(|_| m.text.is_empty())
-                                            .map_or_else(
-                                                || m.text.clone(),
-                                                |file| format!("Dosya · {}", file.name),
-                                            );
-                                        let preview = if room.group {
-                                            format!("{} · {body}", m.author.data.name)
-                                        } else {
-                                            body
-                                        };
+                                        let preview = host.online.then(|| {
+                                            let body = m
+                                                .attachment
+                                                .as_ref()
+                                                .filter(|_| m.text.is_empty())
+                                                .map_or_else(
+                                                    || m.text.clone(),
+                                                    |file| format!("Dosya · {}", file.name),
+                                                );
+                                            if room.group {
+                                                format!("{} · {body}", m.author.data.name)
+                                            } else {
+                                                body
+                                            }
+                                        });
                                         (m.sent_at, preview)
                                     }),
                                 )
@@ -2169,7 +2209,7 @@ impl App {
                         found = true;
                         let has_history = last.is_some();
                         let (time, preview) = last
-                            .map(|(t, p)| (time(t), short(&p, 36)))
+                            .and_then(|(t, p)| p.map(|p| (time(t), short(&p, 36))))
                             .unwrap_or_default();
                         let row = visual::chat_row(
                             ui,
@@ -2278,6 +2318,23 @@ impl App {
     }
 
     fn conversation(&mut self, ui: &mut Ui, s: Selection, link: Link, room: Room) {
+        if !link.online {
+            if self
+                .message_details
+                .as_ref()
+                .is_some_and(|(selection, _)| selection.host == s.host)
+            {
+                self.message_details = None;
+            }
+            if self
+                .viewer_source
+                .as_ref()
+                .is_some_and(|(selection, _)| selection.host == s.host)
+            {
+                self.viewer.close();
+                self.viewer_source = None;
+            }
+        }
         let messages: Vec<_> = link.visible_messages(room.id).collect();
         let owner = room.owner == self.id();
         ui.horizontal_wrapped(|ui| {
@@ -2317,12 +2374,6 @@ impl App {
                     ui.weak("Bire bir sohbet");
                 }
             });
-            if !link.online {
-                ui.label(RichText::new(connection_help(&link)).color(Color32::LIGHT_YELLOW));
-                if ui.button("Bağlantıyı kontrol et").clicked() {
-                    self.command(Command::RefreshConnection(s.host.clone()));
-                }
-            }
             if self.preferences.developer_mode && ui.button("Teknik ayrıntılar").clicked() {
                 self.open_diagnostics(s.host.clone());
             }
@@ -2352,7 +2403,8 @@ impl App {
                         self.command(Command::Archive(s.clone(), !archived));
                         ui.close();
                     }
-                    if let Some(first) = messages.first()
+                    if link.online
+                        && let Some(first) = messages.first()
                         && first.seq > link.cleared_through(room.id) + 1
                         && ui.button("Önceki mesajlar").clicked()
                     {
@@ -2367,7 +2419,7 @@ impl App {
                         ui.close();
                     }
                 });
-                if room.group && room.active && !room.closed {
+                if link.online && room.group && room.active && !room.closed {
                     if owner && ui.button("Davet et").clicked() {
                         self.invite = !self.invite;
                     }
@@ -2382,7 +2434,8 @@ impl App {
                 for member in &room.members {
                     ui.horizontal(|ui| {
                         ui.label(format!("{}  @{}", member.data.name, member.data.handle));
-                        if owner
+                        if link.online
+                            && owner
                             && !room.closed
                             && member.data.key != self.id()
                             && ui.small_button("Çıkar").clicked()
@@ -2391,7 +2444,7 @@ impl App {
                         }
                     });
                 }
-                if owner && !room.closed {
+                if link.online && owner && !room.closed {
                     if self.confirm_close {
                         if ui.button("Grubu kapatmayı onayla").clicked() {
                             self.command(Command::Close(s.clone()));
@@ -2406,7 +2459,7 @@ impl App {
                 }
             });
         }
-        if self.invite && room.group && room.active && !room.closed && owner {
+        if link.online && self.invite && room.group && room.active && !room.closed && owner {
             ui.strong("Kişi davet et");
             let people = self
                 .view
@@ -2454,7 +2507,8 @@ impl App {
         }
         ui.separator();
         let through = messages.last().map_or(0, |m| m.seq);
-        if through > *link.seen.get(&room.id).unwrap_or(&0)
+        if link.online
+            && through > *link.seen.get(&room.id).unwrap_or(&0)
             && ui.ctx().input(|input| input.focused)
             && self.read_sent.as_ref() != Some(&(s.clone(), through))
         {
@@ -2466,7 +2520,8 @@ impl App {
             .as_ref()
             .is_some_and(|view| view.local.removals.contains(&s));
         if room.active && !room.closed && !removal_pending {
-            if self.current_draft() == DraftState::default()
+            if link.online
+                && self.current_draft() == DraftState::default()
                 && let Some(item) = link.queue.iter().find(|item| {
                     item.draft.room == room.id
                         && item.error.is_some()
@@ -2481,8 +2536,8 @@ impl App {
             } else {
                 0
             });
-            self.chat_composer(ui, &s, &room, limit);
-        } else if !room.group {
+            self.chat_composer(ui, &s, &room, limit, link.online);
+        } else if link.online && !room.group {
             ui.weak(if removal_pending {
                 "Kaldırma bekliyor"
             } else {
@@ -2495,6 +2550,15 @@ impl App {
             .get(&Self::draft_key(&s))
             .unwrap_or(&self.preferences.wallpaper);
         visual::wallpaper(ui, ui.available_rect_before_wrap(), wallpaper);
+        if !link.online {
+            if visual::offline_curtain(
+                ui,
+                link.certificate_rejected.then(|| connection_help(&link)),
+            ) {
+                self.command(Command::RefreshConnection(s.host.clone()));
+            }
+            return;
+        }
         let bottom = self.jump.is_none();
         ScrollArea::vertical()
             .id_salt((&s.host, s.room))
@@ -2681,7 +2745,14 @@ impl App {
         });
     }
 
-    fn chat_composer(&mut self, ui: &mut Ui, selection: &Selection, room: &Room, limit: usize) {
+    fn chat_composer(
+        &mut self,
+        ui: &mut Ui,
+        selection: &Selection,
+        room: &Room,
+        limit: usize,
+        online: bool,
+    ) {
         let colors = visual::palette(self.role);
         let panel = egui::Id::new(("conversation-composer", selection.room));
         egui::TopBottomPanel::bottom(panel)
@@ -2694,6 +2765,46 @@ impl App {
             )
             .show_separator_line(false)
             .show_inside(ui, |ui| {
+                let draft_id = panel.with("input");
+                if !online {
+                    if ui.memory(|memory| memory.has_focus(draft_id)) {
+                        ui.memory_mut(|memory| memory.surrender_focus(draft_id));
+                    }
+                    ui.add_enabled_ui(false, |ui| {
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            visual::composer_popup(ui, Outline::Attachment, "Dosya ekle", |_| {});
+                            visual::composer_popup(ui, Outline::Emoji, "Emoji", |_| {});
+                            if self.role == Role::Human {
+                                ui.menu_button("Ajanla yap", |_| {});
+                            }
+                        });
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.;
+                            let width = (ui.available_width() - 76.).max(40.);
+                            let mut disabled_draft = String::new();
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(width, 36.),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    ui.add_sized(
+                                        [width, 36.],
+                                        egui::TextEdit::multiline(&mut disabled_draft)
+                                            .id(draft_id.with("offline"))
+                                            .hint_text(
+                                                RichText::new("Mesaj yaz…").color(MUTED),
+                                            )
+                                            .desired_rows(1)
+                                            .margin(egui::Margin::symmetric(10, 8)),
+                                    );
+                                },
+                            );
+                            ui.add(visual::primary(ui, "Gönder").min_size(egui::vec2(64., 36.)));
+                        });
+                    });
+                    return;
+                }
                 if let Some((sending, id, _)) = &self.submitted
                     && sending == selection
                     && let Some(session) = &self.session
@@ -3260,6 +3371,7 @@ impl App {
                                     ));
                                 }
                                 self.viewer.open(file.name.clone(), path);
+                                self.viewer_source = Some((selection.clone(), message.seq));
                             }
                             Err(error) => self.notice = format!("Fotoğraf açılamadı: {error}"),
                         }
@@ -3915,6 +4027,7 @@ impl App {
     }
 
     fn chat_dialogs(&mut self, ctx: &UiContext) {
+        self.close_offline_overlays();
         if let Some(exit) = self.confirm_sign_out {
             let modal = egui::Modal::new(egui::Id::new("leave-hosted-chats")).show(ctx, |ui| {
                 ui.set_max_width(400.);
@@ -3992,6 +4105,7 @@ impl App {
                             self.reply = None;
                             self.jump = None;
                             self.viewer.close();
+                            self.viewer_source = None;
                             self.save_preferences();
                         }
                         self.command(Command::ClearChat(selection));
@@ -4055,6 +4169,7 @@ impl App {
                 .view
                 .as_ref()
                 .and_then(|view| view.local.hosts.get(&selection.host))
+            && link.online
             && let Some(message) = link.messages.get(seq)
         {
             let mut open = true;
@@ -5694,6 +5809,7 @@ impl eframe::App for App {
         }
         if self.identity.is_none() {
             self.viewer.close();
+            self.viewer_source = None;
             self.login(ctx);
             #[cfg(windows)]
             taskbar::update(&mut self.taskbar_icon, _frame, self.role);
@@ -5712,8 +5828,12 @@ impl eframe::App for App {
             return;
         }
         self.workspace(ctx);
+        self.close_offline_overlays();
         if self.viewer.is_open() {
             self.viewer.show(ctx);
+            if !self.viewer.is_open() {
+                self.viewer_source = None;
+            }
         }
         self.save_preferences();
         ctx.request_repaint_after(Duration::from_millis(180));
@@ -6585,7 +6705,7 @@ mod visual_tests {
                 },
                 |ctx| {
                     egui::CentralPanel::default()
-                        .show(ctx, |ui| app.chat_composer(ui, &selection, &room, 0));
+                        .show(ctx, |ui| app.chat_composer(ui, &selection, &room, 0, true));
                 },
             )
         };
@@ -6990,5 +7110,583 @@ mod visual_tests {
                 }));
             }
         }
+    }
+
+    #[test]
+    fn offline_curtain_hides_content_closes_overlays_and_restores_on_reconnect() -> Result<()> {
+        use crate::protocol::{AttachmentInfo, AttachmentPreview, Draft, HostAddress};
+        let temp = tempfile::tempdir()?;
+        let preview_file = temp.path().join("cached.png");
+        image::RgbImage::from_pixel(64, 64, image::Rgb([40, 120, 140])).save(&preview_file)?;
+        let mut preview_jpeg = Vec::new();
+        image::codecs::jpeg::JpegEncoder::new(&mut preview_jpeg).encode_image(
+            &image::RgbImage::from_pixel(32, 32, image::Rgb([40, 120, 140])),
+        )?;
+        let preview = AttachmentPreview {
+            width: 32,
+            height: 32,
+            data: crate::identity::encode(&preview_jpeg),
+        };
+
+        for role in [Role::Human, Role::Agent] {
+            let me = Identity::generate(role, "deniz", "Deniz")?;
+            let peer = Identity::generate(Role::Human, "ekin", "Ekin")?;
+            let offline_room = Room {
+                id: uuid::Uuid::new_v4(),
+                name: "Çevrimdışı Oda".into(),
+                owner: peer.id().into(),
+                group: false,
+                active: true,
+                closed: false,
+                members: vec![me.card.clone(), peer.card.clone()],
+            };
+            let online_room = Room {
+                id: uuid::Uuid::new_v4(),
+                name: "Çevrimiçi Oda".into(),
+                owner: me.id().into(),
+                group: false,
+                active: true,
+                closed: false,
+                members: vec![me.card.clone(), peer.card.clone()],
+            };
+            let secret_message = Message {
+                mode: None,
+                withdrawn: false,
+                undo_until_ms: 0,
+                seq: 1,
+                room: offline_room.id,
+                client_id: uuid::Uuid::new_v4(),
+                author: peer.card.clone(),
+                text: "Gizli mesaj metni".into(),
+                sent_at: 62_760,
+                reply: None,
+                root: None,
+                invitation: None,
+                attachment: Some(AttachmentInfo {
+                    name: "gizli-ek.png".into(),
+                    bytes: 2048,
+                    preview: Some(preview.clone()),
+                    binary: false,
+                }),
+            };
+            let online_message = Message {
+                mode: None,
+                withdrawn: false,
+                undo_until_ms: 0,
+                seq: 1,
+                room: online_room.id,
+                client_id: uuid::Uuid::new_v4(),
+                author: peer.card.clone(),
+                text: "Bağlı oda mesajı".into(),
+                sent_at: 62_700,
+                reply: None,
+                root: None,
+                invitation: None,
+                attachment: None,
+            };
+            let queued_draft = Draft {
+                mode: None,
+                id: uuid::Uuid::new_v4(),
+                room: offline_room.id,
+                text: "Kuyruktaki bekleyen mesaj".into(),
+                reply: None,
+                invitation: None,
+                attachment: None,
+            };
+            let mut offline_link: Link = serde_json::from_value(serde_json::json!({
+                "address": HostAddress {
+                    socket: "127.0.0.1:47821".parse()?,
+                    pin: crate::identity::encode([3; 32]),
+                },
+                "cursor": 1,
+                "rooms": [offline_room],
+                "requests": [],
+                "messages": { "1": secret_message },
+                "queue": [{ "draft": queued_draft, "error": null }],
+                "archived": [],
+                "seen": {}
+            }))?;
+            offline_link.online = true;
+            let offline_pin = offline_link.address.pin.clone();
+
+            let mut online_link: Link = serde_json::from_value(serde_json::json!({
+                "address": HostAddress {
+                    socket: "127.0.0.1:47823".parse()?,
+                    pin: crate::identity::encode([4; 32]),
+                },
+                "cursor": 1,
+                "rooms": [online_room],
+                "requests": [],
+                "messages": { "1": online_message },
+                "queue": [],
+                "archived": [],
+                "seen": {}
+            }))?;
+            online_link.online = true;
+            let online_pin = online_link.address.pin.clone();
+
+            let (cmd_tx, cmd_rx) = std::sync::mpsc::channel();
+            let (_view_tx, view_rx) = std::sync::mpsc::channel();
+            let ctx = UiContext::default();
+            visual::theme(&ctx, role);
+            let mut app = App::new(role, temp.path().join(format!("{role:?}")));
+            app.identity = Some(me);
+            app.session = Some(Session::for_test(cmd_tx, view_rx));
+
+            let mut local = crate::session::Local::default();
+            local.hosts.insert(offline_pin.clone(), offline_link);
+            local.hosts.insert(online_pin.clone(), online_link);
+            app.view = Some(View {
+                local,
+                host: None,
+                notice: None,
+                copy: None,
+                codex: String::new(),
+            });
+            let offline_selection = Selection {
+                host: offline_pin.clone(),
+                room: offline_room.id,
+            };
+            let online_selection = Selection {
+                host: online_pin.clone(),
+                room: online_room.id,
+            };
+            app.selected = Some(offline_selection.clone());
+            app.draft = "Taslak korunuyor".into();
+            app.draft_mode = Some(MessageMode::Goal);
+            app.reply = Some((1, "Ekin".into(), "Gizli alıntı".into()));
+            app.attachment = Some(preview_file.clone());
+            app.message_details = Some((offline_selection.clone(), 1));
+            app.viewer.open("gizli-ek.png".into(), preview_file.clone());
+            app.viewer_source = Some((offline_selection.clone(), 1));
+
+            let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080., 720.));
+            let run_frame = |app: &mut App, events| {
+                ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(bounds),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| {
+                        app.navigation(ctx);
+                        app.chat_dialogs(ctx);
+                        app.workspace(ctx);
+                        app.close_offline_overlays();
+                        if app.viewer.is_open() {
+                            app.viewer.show(ctx);
+                        }
+                    },
+                )
+            };
+            fn shape_center(
+                shape: &egui::Shape,
+                clip: egui::Rect,
+                bounds: egui::Rect,
+                needle: &str,
+            ) -> Option<egui::Pos2> {
+                match shape {
+                    egui::Shape::Text(text) if text.galley.job.text.contains(needle) => {
+                        let center = shape.visual_bounding_rect().center();
+                        (bounds.contains(center) && clip.contains(center)).then_some(center)
+                    }
+                    egui::Shape::Vec(shapes) => shapes
+                        .iter()
+                        .find_map(|nested| shape_center(nested, clip, bounds, needle)),
+                    _ => None,
+                }
+            }
+            fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
+                match shape {
+                    egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+                    egui::Shape::Vec(shapes) => {
+                        shapes.iter().any(|nested| shape_contains(nested, needle))
+                    }
+                    _ => false,
+                }
+            }
+            let find_text = |frame: &egui::FullOutput, needle: &str| {
+                frame.shapes.iter().find_map(|clipped| {
+                    shape_center(&clipped.shape, clipped.clip_rect, bounds, needle)
+                })
+            };
+            let any_text = |frame: &egui::FullOutput, needle: &str| {
+                frame
+                    .shapes
+                    .iter()
+                    .any(|clipped| shape_contains(&clipped.shape, needle))
+            };
+
+            let draft_id = egui::Id::new(("conversation-composer", offline_room.id)).with("input");
+            set_composer_cursor(&ctx, draft_id, 6);
+            run_frame(&mut app, vec![]);
+            let connected_frame = run_frame(&mut app, vec![]);
+            assert!(app.message_details.is_some());
+            assert!(app.viewer.is_open());
+            for visible in [
+                "Gizli mesaj metni",
+                "gizli-ek.png",
+                "Kuyruktaki bekleyen mesaj",
+                "Gizli alıntı",
+                "Taslak korunuyor",
+            ] {
+                assert!(
+                    any_text(&connected_frame, visible),
+                    "{role:?}: {visible:?} must render while connected"
+                );
+            }
+
+            // Transition connected -> offline in the same egui::Context.
+            app.view
+                .as_mut()
+                .unwrap()
+                .local
+                .hosts
+                .get_mut(&offline_pin)
+                .unwrap()
+                .online = false;
+            let first_offline = run_frame(&mut app, vec![]);
+            let offline_frame = run_frame(&mut app, vec![]);
+            assert!(app.message_details.is_none());
+            assert!(!app.viewer.is_open());
+            assert!(app.viewer_source.is_none());
+            assert!(
+                find_text(
+                    &offline_frame,
+                    "Bu sohbeti çalıştıran cihaz şu anda çevrimdışı."
+                )
+                .is_some()
+            );
+            assert!(find_text(&offline_frame, "Mesaj yaz…").is_some());
+            let retry_pos =
+                find_text(&offline_frame, "Bağlantıyı kontrol et").expect("retry button visible");
+            for forbidden in [
+                "Gizli mesaj metni",
+                "gizli-ek.png",
+                "Kuyruktaki bekleyen mesaj",
+                "Gizli alıntı",
+                "Taslak korunuyor",
+                "Mesaj bilgisi",
+            ] {
+                for frame in [&first_offline, &offline_frame] {
+                    assert!(
+                        !any_text(frame, forbidden),
+                        "{role:?}: {forbidden:?} must not render while offline"
+                    );
+                }
+            }
+            assert!(find_text(&offline_frame, "Çevrimdışı Oda").is_some());
+            assert!(find_text(&offline_frame, "Çevrimiçi Oda").is_some());
+
+            // Passive composer ignores typing, Enter, and Send clicks while preserving drafts.
+            let send_pos = find_text(&offline_frame, "Gönder").expect("passive send button");
+            let click = |pos, pressed| egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed,
+                modifiers: egui::Modifiers::NONE,
+            };
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::Text("eklenmemeli".into()),
+                    egui::Event::Key {
+                        key: egui::Key::Enter,
+                        physical_key: None,
+                        pressed: true,
+                        repeat: false,
+                        modifiers: egui::Modifiers::NONE,
+                    },
+                    egui::Event::PointerMoved(send_pos),
+                    click(send_pos, true),
+                ],
+            );
+            run_frame(&mut app, vec![click(send_pos, false)]);
+            assert_eq!(app.draft, "Taslak korunuyor");
+            assert!(app.submitted.is_none());
+
+            // "Bağlantıyı kontrol et" triggers safe RefreshConnection.
+            run_frame(
+                &mut app,
+                vec![egui::Event::PointerMoved(retry_pos), click(retry_pos, true)],
+            );
+            run_frame(&mut app, vec![click(retry_pos, false)]);
+            let mut refreshed = false;
+            while let Ok(command) = cmd_rx.try_recv() {
+                if matches!(command, Command::RefreshConnection(pin) if pin == offline_pin) {
+                    refreshed = true;
+                }
+            }
+            assert!(refreshed, "{role:?}: retry button must refresh host");
+
+            // Chat list & app navigation still work while the selected chat is offline.
+            let online_row =
+                find_text(&offline_frame, "Çevrimiçi Oda").expect("online chat row clickable");
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(online_row),
+                    click(online_row, true),
+                ],
+            );
+            let switched = run_frame(&mut app, vec![click(online_row, false)]);
+            assert_eq!(app.selected.as_ref(), Some(&online_selection));
+            assert!(find_text(&switched, "Bağlı oda mesajı").is_some());
+
+            let contacts_nav = find_text(&switched, "Kişiler").expect("navigation rail works");
+            run_frame(
+                &mut app,
+                vec![
+                    egui::Event::PointerMoved(contacts_nav),
+                    click(contacts_nav, true),
+                ],
+            );
+            run_frame(&mut app, vec![click(contacts_nav, false)]);
+            assert_eq!(app.page, Page::Contacts);
+
+            // Switch back to the offline chat, then reconnect its host: curtain lifts and drafts/queue survive.
+            app.page = Page::Chats;
+            app.save_preferences();
+            app.choose(offline_selection.clone());
+            app.view
+                .as_mut()
+                .unwrap()
+                .local
+                .hosts
+                .get_mut(&offline_pin)
+                .unwrap()
+                .online = true;
+            run_frame(&mut app, vec![]);
+            let reconnected = run_frame(&mut app, vec![]);
+            assert!(
+                find_text(
+                    &reconnected,
+                    "Bu sohbeti çalıştıran cihaz şu anda çevrimdışı."
+                )
+                .is_none()
+            );
+            assert!(find_text(&reconnected, "Gizli mesaj metni").is_some());
+            assert!(find_text(&reconnected, "gizli-ek.png").is_some());
+            assert!(find_text(&reconnected, "Kuyruktaki bekleyen mesaj").is_some());
+            assert!(find_text(&reconnected, "Taslak korunuyor").is_some());
+            assert_eq!(
+                egui::TextEdit::load_state(&ctx, draft_id)
+                    .and_then(|state| state.cursor.char_range())
+                    .map(|range| range.primary.index),
+                Some(6)
+            );
+            assert_eq!(app.draft, "Taslak korunuyor");
+            assert_eq!(app.draft_mode, Some(MessageMode::Goal));
+            assert_eq!(
+                app.reply.as_ref().map(|(_, _, q)| q.as_str()),
+                Some("Gizli alıntı")
+            );
+            assert_eq!(app.attachment.as_ref(), Some(&preview_file));
+            assert_eq!(
+                app.view.as_ref().unwrap().local.hosts[&offline_pin]
+                    .queue
+                    .len(),
+                1
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn real_host_stop_and_reconnect_lifts_offline_curtain_automatically() -> Result<()> {
+        use crate::vpn::BindTarget;
+        use std::time::Instant;
+
+        let temp = tempfile::tempdir()?;
+        let profiles = temp.path().join("profiles");
+        let inbox = temp.path().join("inbox");
+        let human = Identity::generate(Role::Human, "deniz", "Deniz")?;
+        let agent = Identity::generate(Role::Agent, "poyraz", "Poyraz")?;
+
+        let host_session = Session::new(profiles.clone(), human.clone(), Some(inbox.clone()))?;
+        let agent_session = Session::new(profiles.clone(), agent.clone(), Some(inbox))?;
+
+        let pump = |app: &mut App, ctx: &UiContext, pred: &dyn Fn(&App) -> bool| -> Result<()> {
+            let deadline = Instant::now() + Duration::from_secs(12);
+            while Instant::now() < deadline {
+                app.update_view(ctx);
+                if pred(app) {
+                    return Ok(());
+                }
+                std::thread::sleep(Duration::from_millis(25));
+            }
+            anyhow::bail!("Timed out waiting for UI state")
+        };
+
+        let human_ctx = UiContext::default();
+        visual::theme(&human_ctx, Role::Human);
+        let mut human_app = App::new(Role::Human, temp.path().join("human-ui"));
+        human_app.identity = Some(human.clone());
+        human_app.session = Some(host_session);
+
+        let agent_ctx = UiContext::default();
+        visual::theme(&agent_ctx, Role::Agent);
+        let mut agent_app = App::new(Role::Agent, temp.path().join("agent-ui"));
+        agent_app.identity = Some(agent.clone());
+        agent_app.session = Some(agent_session);
+
+        human_app.command(Command::ConnectNetwork(BindTarget::Address(
+            "127.0.0.1:0".parse()?,
+        )));
+        pump(&mut human_app, &human_ctx, &|app| {
+            app.view.as_ref().is_some_and(|view| view.host.is_some())
+        })?;
+        let address = human_app
+            .view
+            .as_ref()
+            .and_then(|v| v.host.clone())
+            .unwrap();
+
+        human_app.command(Command::Import(pack("card", &agent.card)?));
+        pump(&mut human_app, &human_ctx, &|app| {
+            app.view
+                .as_ref()
+                .is_some_and(|v| v.local.contacts.contains_key(agent.id()))
+        })?;
+        human_app.command(Command::Offer(agent.card.clone()));
+
+        pump(&mut agent_app, &agent_ctx, &|app| {
+            app.view.as_ref().is_some_and(|v| {
+                v.local
+                    .hosts
+                    .get(&address.pin)
+                    .is_some_and(|link| !link.requests.is_empty())
+            })
+        })?;
+        let request =
+            agent_app.view.as_ref().unwrap().local.hosts[&address.pin].requests[0].clone();
+        agent_app.command(Command::Decide(
+            address.pin.clone(),
+            Box::new(request.clone()),
+            true,
+        ));
+        let room_id = request.terms.data.id;
+        let selection = Selection {
+            host: address.pin.clone(),
+            room: room_id,
+        };
+        pump(&mut human_app, &human_ctx, &|app| {
+            app.view.as_ref().is_some_and(|v| {
+                v.local.hosts[&address.pin]
+                    .rooms
+                    .iter()
+                    .any(|r| r.id == room_id)
+            })
+        })?;
+        human_app.command(Command::SendDraft(
+            selection.clone(),
+            uuid::Uuid::new_v4(),
+            "Canlı bağlantı mesajı".into(),
+            None,
+            None,
+        ));
+        pump(&mut agent_app, &agent_ctx, &|app| {
+            app.view.as_ref().is_some_and(|v| {
+                v.local.hosts[&address.pin]
+                    .last(room_id)
+                    .is_some_and(|m| m.text == "Canlı bağlantı mesajı")
+            })
+        })?;
+
+        let bounds = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080., 720.));
+        let render = |app: &mut App, ctx: &UiContext| {
+            ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(bounds),
+                    ..Default::default()
+                },
+                |ctx| {
+                    app.update_view(ctx);
+                    app.navigation(ctx);
+                    app.chat_dialogs(ctx);
+                    app.workspace(ctx);
+                },
+            )
+        };
+        fn shape_contains(shape: &egui::Shape, needle: &str) -> bool {
+            match shape {
+                egui::Shape::Text(text) => text.galley.job.text.contains(needle),
+                egui::Shape::Vec(shapes) => {
+                    shapes.iter().any(|nested| shape_contains(nested, needle))
+                }
+                _ => false,
+            }
+        }
+        let has_text = |frame: &egui::FullOutput, needle: &str| {
+            frame
+                .shapes
+                .iter()
+                .any(|clipped| shape_contains(&clipped.shape, needle))
+        };
+
+        render(&mut agent_app, &agent_ctx);
+        agent_app.draft = "Ajan taslağı".into();
+        let connected_agent = render(&mut agent_app, &agent_ctx);
+        assert!(has_text(&connected_agent, "Canlı bağlantı mesajı"));
+        assert!(has_text(&connected_agent, "Ajan taslağı"));
+
+        // Stop the host: both clients transition to offline curtain and hide real message + draft text.
+        human_app.command(Command::Stop);
+        pump(&mut human_app, &human_ctx, &|app| {
+            app.view
+                .as_ref()
+                .is_some_and(|v| !v.local.hosts[&address.pin].online)
+        })?;
+        let human_offline = render(&mut human_app, &human_ctx);
+        assert!(has_text(
+            &human_offline,
+            "Bu sohbeti çalıştıran cihaz şu anda çevrimdışı."
+        ));
+        assert!(!has_text(&human_offline, "Canlı bağlantı mesajı"));
+
+        agent_app.command(Command::RefreshConnection(address.pin.clone()));
+        pump(&mut agent_app, &agent_ctx, &|app| {
+            app.view
+                .as_ref()
+                .is_some_and(|v| !v.local.hosts[&address.pin].online)
+        })?;
+        let agent_offline = render(&mut agent_app, &agent_ctx);
+        assert!(has_text(
+            &agent_offline,
+            "Bu sohbeti çalıştıran cihaz şu anda çevrimdışı."
+        ));
+        assert!(!has_text(&agent_offline, "Canlı bağlantı mesajı"));
+        assert!(!has_text(&agent_offline, "Ajan taslağı"));
+        assert_eq!(agent_app.draft, "Ajan taslağı");
+
+        // Restart host on the same socket: curtain lifts automatically and drafts remain intact.
+        human_app.command(Command::ConnectNetwork(BindTarget::Address(address.socket)));
+        pump(&mut human_app, &human_ctx, &|app| {
+            app.view
+                .as_ref()
+                .is_some_and(|v| v.local.hosts[&address.pin].online)
+        })?;
+        agent_app.command(Command::RefreshConnection(address.pin.clone()));
+        pump(&mut agent_app, &agent_ctx, &|app| {
+            app.view
+                .as_ref()
+                .is_some_and(|v| v.local.hosts[&address.pin].online)
+        })?;
+
+        let human_online = render(&mut human_app, &human_ctx);
+        let agent_online = render(&mut agent_app, &agent_ctx);
+        assert!(!has_text(
+            &human_online,
+            "Bu sohbeti çalıştıran cihaz şu anda çevrimdışı."
+        ));
+        assert!(has_text(&human_online, "Canlı bağlantı mesajı"));
+        assert!(!has_text(
+            &agent_online,
+            "Bu sohbeti çalıştıran cihaz şu anda çevrimdışı."
+        ));
+        assert!(has_text(&agent_online, "Canlı bağlantı mesajı"));
+        assert!(has_text(&agent_online, "Ajan taslağı"));
+        assert_eq!(agent_app.draft, "Ajan taslağı");
+        Ok(())
     }
 }
