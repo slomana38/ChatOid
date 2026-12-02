@@ -1671,6 +1671,25 @@ impl Drop for Server {
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires Codex Desktop to be installed for the current Windows user"]
+    fn installed_codex_initializes_app_server_without_path() -> Result<()> {
+        let executable = crate::agent::windows_codex(None).context("Codex Desktop bulunamadı")?;
+        let settings = Settings {
+            codex: executable.to_string_lossy().into_owned(),
+            ..Settings::default()
+        };
+        let root = tempfile::tempdir()?;
+        let mut command = app_server_command(&settings, Some(root.path()), "disabled")?;
+        command.env_remove("PATH");
+        let mut server = Server::start(&mut command)?;
+        server.deadline = Instant::now() + Duration::from_secs(15);
+        server.initialize(false, &AtomicBool::new(false))?;
+        server.finish();
+        Ok(())
+    }
+
     #[test]
     fn mcp_setup_rejects_config_paths_and_url_credentials() {
         let mut setup = McpSetup {

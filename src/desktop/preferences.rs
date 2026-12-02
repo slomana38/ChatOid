@@ -1,5 +1,5 @@
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
@@ -53,6 +53,7 @@ impl Default for Wallpaper {
 pub struct Preferences {
     pub wallpaper: Wallpaper,
     pub room_wallpapers: BTreeMap<String, Wallpaper>,
+    pub muted_chats: BTreeSet<String>,
     pub drafts: BTreeMap<String, DraftState>,
     pub local_discovery: bool,
     pub developer_mode: bool,

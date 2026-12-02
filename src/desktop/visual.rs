@@ -108,22 +108,22 @@ pub struct Palette {
 pub fn palette(role: Role) -> Palette {
     let colors = match role {
         Role::Human => [
-            [20, 23, 25],
-            [27, 31, 33],
-            [35, 40, 42],
-            [53, 62, 64],
+            [17, 23, 27],
+            [23, 31, 36],
+            [34, 45, 52],
+            [51, 67, 75],
             crate::branding::accent(false),
-            [39, 67, 59],
-            [29, 35, 36],
+            [30, 64, 72],
+            [27, 37, 43],
         ],
         Role::Agent => [
-            [23, 22, 27],
-            [31, 29, 36],
-            [41, 38, 47],
-            [61, 56, 72],
+            [22, 20, 30],
+            [30, 27, 40],
+            [43, 39, 56],
+            [63, 57, 80],
             crate::branding::accent(true),
-            [60, 51, 76],
-            [35, 32, 42],
+            [60, 47, 89],
+            [35, 31, 49],
         ],
     };
     let [base, panel, raised, border, accent, tint, chrome] =
@@ -249,8 +249,12 @@ pub fn brand(ui: &mut Ui, label: &str) {
     brand_mark(ui, label, 32., 20.);
 }
 
-pub fn workspace_brand(ui: &mut Ui, label: &str) {
-    brand_mark(ui, label, 26., 17.);
+pub fn workspace_mark(ui: &mut Ui, label: &str) {
+    let colors = current(ui.ctx());
+    let (rect, response) = ui.allocate_exact_size(Vec2::splat(34.), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 11., colors.accent);
+    glyph(ui.painter(), rect.center(), 10., colors.base);
+    response.on_hover_text(label);
 }
 
 fn brand_mark(ui: &mut Ui, label: &str, side: f32, title_size: f32) {
@@ -506,27 +510,36 @@ pub fn chat_row(
     unread: usize,
     targeted: bool,
     selected: bool,
+    peer: Option<(
+        &crate::identity::Card,
+        Option<&crate::protocol::AvatarPhoto>,
+    )>,
 ) -> egui::Response {
     let colors = current(ui.ctx());
     let (rect, response) =
-        ui.allocate_exact_size(vec2(ui.available_width(), 53.), egui::Sense::click());
+        ui.allocate_exact_size(vec2(ui.available_width(), 58.), egui::Sense::click());
     response.widget_info(|| {
         egui::WidgetInfo::selected(egui::WidgetType::SelectableLabel, true, selected, name)
     });
-    let fill = if selected {
-        colors.tint
-    } else if response.hovered() {
+    let fill = if selected || response.hovered() {
         colors.raised
     } else {
         colors.panel
     };
     let paint = ui.painter_at(rect);
-    paint.rect_filled(rect, 10., fill);
-    if response.has_focus() {
+    paint.rect_filled(rect, 8., fill);
+    if selected || response.has_focus() {
         paint.rect_stroke(
             rect,
-            10.,
-            Stroke::new(1_f32, colors.accent.gamma_multiply(0.65)),
+            8.,
+            Stroke::new(
+                1_f32,
+                if selected {
+                    colors.border
+                } else {
+                    colors.accent
+                },
+            ),
             egui::StrokeKind::Inside,
         );
     }
@@ -537,64 +550,157 @@ pub fn chat_row(
             colors.accent,
         );
     }
-    draw_avatar(
-        &paint,
-        Rect::from_center_size(pos2(rect.left() + 24., rect.center().y), Vec2::splat(32.)),
-        name,
-        colors,
-    );
-    let x = rect.left() + 47.;
-    let name_width = (rect.width() - 100.).max(28.);
+    let avatar = Rect::from_center_size(pos2(rect.left() + 29., rect.center().y), Vec2::splat(38.));
+    if let Some((card, photo)) = peer {
+        draw_participant_avatar(ui, avatar, card, photo);
+    } else {
+        draw_avatar(&paint, avatar, name, colors);
+    }
+    let x = rect.left() + 57.;
+    let name_width = (rect.width() - 115.).max(28.);
     let mut title =
         egui::text::LayoutJob::simple(name.to_owned(), FontId::proportional(14.), INK, name_width);
     title.wrap.max_rows = 1;
-    paint.galley(pos2(x, rect.top() + 8.), paint.layout_job(title), INK);
+    paint.galley(pos2(x, rect.top() + 10.), paint.layout_job(title), INK);
     let mut detail = egui::text::LayoutJob::simple(
         preview.to_owned(),
         FontId::proportional(12.),
         MUTED,
-        (name_width + 28.).max(30.),
+        (rect.width() - if unread > 0 { 105. } else { 66. }).max(30.),
     );
     detail.wrap.max_rows = 1;
-    paint.galley(pos2(x, rect.top() + 28.), paint.layout_job(detail), MUTED);
+    paint.galley(pos2(x, rect.top() + 32.), paint.layout_job(detail), MUTED);
     paint.text(
-        rect.right_top() + vec2(-9., 8.),
+        rect.right_top() + vec2(-11., 11.),
         Align2::RIGHT_TOP,
         time,
         FontId::proportional(11.),
-        MUTED,
+        if unread > 0 { colors.accent } else { MUTED },
     );
     if unread > 0 {
-        let count = if targeted {
-            format!("@{unread}")
+        let count = if unread > 99 {
+            "99+".to_owned()
         } else {
             unread.to_string()
         };
+        let count = if targeted { format!("@{count}") } else { count };
+        let center = rect.right_bottom() + vec2(-22., -17.);
+        let badge = Rect::from_center_size(center, vec2(12. + 6. * count.len() as f32, 18.));
+        paint.rect_filled(badge, 9., colors.accent);
         paint.text(
-            rect.right_bottom() + vec2(-9., -8.),
-            Align2::RIGHT_BOTTOM,
+            center,
+            Align2::CENTER_CENTER,
             count,
-            FontId::proportional(12.),
-            colors.accent,
+            FontId::proportional(10.5),
+            colors.base,
         );
     }
-    response
+    response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn chat_background(ui: &Ui, rect: Rect) {
     let colors = current(ui.ctx());
     let paint = ui.painter_at(rect);
-    let dot = colors.border.gamma_multiply(0.16);
-    for y in 1..(rect.height() / 28.) as u32 {
-        for x in 1..(rect.width() / 28.) as u32 {
-            let position = rect.min
+    let dot = colors.border.gamma_multiply(0.62);
+    let line = Stroke::new(1.1_f32, colors.border.gamma_multiply(0.90));
+    let node = Stroke::new(1.1_f32, colors.accent.gamma_multiply(0.36));
+    const TILE: f32 = 116.;
+    for row in 0..(rect.height() / TILE).ceil() as u32 {
+        for column in 0..=(rect.width() / TILE).ceil() as u32 {
+            let stagger = if row % 2 == 0 { 0. } else { TILE / 2. };
+            let center = rect.min
                 + vec2(
-                    x as f32 * 28. + if y % 2 == 0 { 9. } else { 0. },
-                    y as f32 * 28.,
+                    (column as f32 + 0.5) * TILE - stagger,
+                    (row as f32 + 0.5) * TILE,
                 );
-            paint.circle_filled(position, 0.8, dot);
+            for offset in [vec2(-43., -38.), vec2(44., 31.), vec2(26., -46.)] {
+                paint.circle_filled(center + offset, 1.5, dot);
+            }
+            match (column + 2 * row) % 3 {
+                0 => {
+                    let a = center + vec2(-29., 17.);
+                    let b = center + vec2(30., -19.);
+                    paint.add(Shape::line(
+                        vec![a, center + vec2(-11., 17.), center + vec2(14., -19.), b],
+                        line,
+                    ));
+                    paint.circle_stroke(a, 5., node);
+                    paint.circle_stroke(b, 5., node);
+                    paint.circle_filled(center + vec2(-24., -21.), 2., dot);
+                }
+                1 => {
+                    paint.circle_stroke(center, 18., line);
+                    paint.circle_stroke(center, 27., line);
+                    paint.circle_stroke(center + vec2(19., -19.), 5., node);
+                    paint.circle_filled(center, 2.5, dot);
+                    paint.line_segment([center + vec2(29., 12.), center + vec2(38., 12.)], line);
+                }
+                _ => {
+                    let top = center + vec2(0., -24.);
+                    let left = center + vec2(-25., 12.);
+                    let right = center + vec2(25., 12.);
+                    paint.add(Shape::closed_line(vec![top, left, right], line));
+                    for point in [top, left, right] {
+                        paint.circle_stroke(point, 4., node);
+                    }
+                    paint.circle_filled(center, 2., dot);
+                }
+            }
         }
     }
+}
+
+pub fn composer_reply(ui: &mut Ui, name: &str, text: &str) -> bool {
+    let colors = current(ui.ctx());
+    let content = egui::Frame::new()
+        .fill(colors.raised)
+        .corner_radius(8)
+        .inner_margin(egui::Margin {
+            left: 12,
+            right: 5,
+            top: 3,
+            bottom: 3,
+        })
+        .show(ui, |ui| {
+            ui.allocate_ui_with_layout(
+                vec2(ui.available_width(), 34.),
+                egui::Layout::right_to_left(egui::Align::Center),
+                |ui| {
+                    let dismiss =
+                        composer_icon_button(ui, Outline::Cross, "Alıntıyı kaldır", false);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.vertical(|ui| {
+                            ui.spacing_mut().item_spacing.y = 0.;
+                            ui.add(
+                                egui::Label::new(
+                                    RichText::new(name).color(colors.accent).strong().size(12.),
+                                )
+                                .truncate(),
+                            );
+                            let snippet = text
+                                .lines()
+                                .find(|line| !line.trim().is_empty())
+                                .unwrap_or(text);
+                            ui.add(
+                                egui::Label::new(RichText::new(snippet).color(MUTED).size(12.))
+                                    .truncate(),
+                            );
+                        });
+                    });
+                    dismiss.clicked()
+                },
+            )
+            .inner
+        });
+    let rect = content.response.rect;
+    ui.painter().line_segment(
+        [
+            rect.left_top() + vec2(5., 7.),
+            rect.left_bottom() + vec2(5., -7.),
+        ],
+        Stroke::new(2_f32, colors.accent),
+    );
+    content.inner
 }
 
 pub fn wallpaper(ui: &Ui, rect: Rect, settings: &super::preferences::Wallpaper) {
@@ -774,12 +880,12 @@ pub fn bubble_lane(
             }
         }
         let frame = egui::Frame::new()
-            .fill(if mine { colors.tint } else { colors.panel })
+            .fill(if mine { colors.tint } else { colors.chrome })
             .corner_radius(egui::CornerRadius {
-                nw: if mine { 11 } else { 4 },
-                ne: if mine { 4 } else { 11 },
-                sw: 11,
-                se: 11,
+                nw: 13,
+                ne: 13,
+                sw: if mine { 13 } else { 4 },
+                se: if mine { 4 } else { 13 },
             })
             .inner_margin(egui::Margin::symmetric(BUBBLE_PADDING as i8, 6))
             .show(ui, |ui| {
@@ -822,6 +928,19 @@ pub fn profile_avatar(
     size: f32,
 ) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::click());
+    draw_participant_avatar(ui, rect, card, photo);
+    response
+        .on_hover_text(format!("{} · @{}", card.data.name, card.data.handle))
+        .on_hover_cursor(egui::CursorIcon::PointingHand)
+}
+
+fn draw_participant_avatar(
+    ui: &Ui,
+    rect: Rect,
+    card: &crate::identity::Card,
+    photo: Option<&crate::protocol::AvatarPhoto>,
+) {
+    let size = rect.width();
     let accent = participant_color(&card.data.key);
     let initials: String = card
         .data
@@ -861,9 +980,6 @@ pub fn profile_avatar(
             accent,
         );
     }
-    response
-        .on_hover_text(format!("{} · @{}", card.data.name, card.data.handle))
-        .on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
 pub fn profile_hero(ui: &mut Ui, draw: impl FnOnce(&mut Ui)) {
@@ -984,40 +1100,94 @@ pub fn profile_action(
     response.on_hover_cursor(egui::CursorIcon::PointingHand)
 }
 
-pub fn account_menu(ui: &mut Ui, name: &str, contents: impl FnOnce(&mut Ui)) {
+pub fn icon_menu(
+    ui: &mut Ui,
+    icon: Outline,
+    label: &str,
+    accent: bool,
+    contents: impl FnOnce(&mut Ui),
+) {
     let colors = current(ui.ctx());
-    let caption = ui
-        .painter()
-        .layout_no_wrap(name.to_owned(), FontId::proportional(13.), INK);
     let button = egui::Button::new("")
-        .min_size(vec2(caption.size().x + 43., 34.))
-        .corner_radius(9)
-        .fill(colors.raised);
+        .min_size(Vec2::splat(34.))
+        .corner_radius(10)
+        .fill(if accent { colors.accent } else { colors.raised });
     let response = egui::containers::menu::MenuButton::from_button(button)
         .ui(ui, contents)
         .0;
-    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, name));
-    let rect = response.rect;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
     outline(
         ui.painter(),
-        Outline::People,
-        Rect::from_center_size(rect.left_center() + vec2(12., 0.), Vec2::splat(13.)),
-        colors.accent,
+        icon,
+        Rect::from_center_size(response.rect.center(), Vec2::splat(17.)),
+        if accent { colors.base } else { INK },
     );
-    ui.painter().galley(
-        pos2(rect.left() + 22., rect.center().y - caption.size().y / 2.),
-        caption,
-        INK,
-    );
-    let caret = rect.right_center() - vec2(11., 0.);
-    ui.painter().add(Shape::line(
-        vec![
-            caret + vec2(-3., -1.5),
-            caret + vec2(0., 1.5),
-            caret + vec2(3., -1.5),
-        ],
-        Stroke::new(1.25_f32, colors.accent),
-    ));
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+pub fn account_avatar_menu(
+    ui: &mut Ui,
+    label: &str,
+    card: &crate::identity::Card,
+    photo: Option<&crate::protocol::AvatarPhoto>,
+    contents: impl FnOnce(&mut Ui),
+) {
+    let Some(photo) = photo else {
+        icon_menu(ui, Outline::People, label, false, contents);
+        return;
+    };
+    let button = egui::Button::new("")
+        .min_size(Vec2::splat(36.))
+        .frame(false);
+    let response = egui::containers::menu::MenuButton::from_button(button)
+        .ui(ui, contents)
+        .0;
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::WidgetType::Button, true, label));
+    draw_participant_avatar(ui, response.rect.shrink(1.), card, Some(photo));
+    response
+        .on_hover_text(label)
+        .on_hover_cursor(egui::CursorIcon::PointingHand);
+}
+
+pub fn inbox_search(ui: &mut Ui, query: &mut String) {
+    let colors = current(ui.ctx());
+    egui::Frame::new()
+        .fill(colors.base)
+        .stroke(Stroke::new(1_f32, colors.border))
+        .corner_radius(8)
+        .inner_margin(egui::Margin::symmetric(9, 4))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.;
+                small_icon(ui, Outline::Search);
+                ui.add(
+                    egui::TextEdit::singleline(query)
+                        .frame(false)
+                        .margin(egui::Margin::ZERO)
+                        .desired_width(ui.available_width())
+                        .min_size(vec2(0., 26.))
+                        .hint_text("Sohbetlerde ara"),
+                );
+            });
+        });
+}
+
+pub fn inbox_filter(ui: &mut Ui, title: &str, selected: bool) -> egui::Response {
+    let colors = current(ui.ctx());
+    ui.add(
+        egui::Button::new(RichText::new(title).size(12.).color(if selected {
+            colors.accent
+        } else {
+            MUTED
+        }))
+        .selected(selected)
+        .fill(if selected { colors.tint } else { colors.panel })
+        .stroke(Stroke::new(1_f32, colors.border))
+        .corner_radius(7)
+        .min_size(vec2(0., 27.)),
+    )
 }
 
 fn avatar_texture(
@@ -1263,6 +1433,7 @@ pub enum Outline {
     Emoji,
     Slash,
     SendUp,
+    More,
 }
 
 fn outline(paint: &egui::Painter, icon: Outline, rect: Rect, ink: Color32) {
@@ -1288,6 +1459,11 @@ fn outline(paint: &egui::Painter, icon: Outline, rect: Rect, ink: Color32) {
         );
     };
     match icon {
+        Outline::More => {
+            for y in [0.22, 0.50, 0.78] {
+                paint.circle_filled(at(0.50, y), rect.width() * 0.085, ink);
+            }
+        }
         Outline::Loop => {
             paint.circle_stroke(at(0.50, 0.50), rect.width() * 0.32, line);
             trace(&[(0.63, 0.18), (0.80, 0.18), (0.80, 0.35)]);

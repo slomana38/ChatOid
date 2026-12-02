@@ -515,7 +515,7 @@ pub enum Command {
     Settings(Settings),
     SignInCodex(String),
     SignInTaskCodex(String),
-    CheckCodex,
+    CheckProvider,
     RetryCodex,
 }
 
@@ -561,7 +561,7 @@ enum ModelTask {
         codex: String,
         tasks: bool,
     },
-    Check,
+    Check(agent::Provider),
     GroupReview {
         selection: Selection,
         source: i64,
@@ -3200,10 +3200,12 @@ impl Worker {
                 });
                 self.codex = "OpenAI girişi tarayıcıda bekleniyor".into();
             }
-            Command::CheckCodex => {
-                ensure!(self.model.is_none(), "Codex meşgul");
+            Command::CheckProvider => {
+                ensure!(self.model.is_none(), "Ajan meşgul");
                 let settings = self.local.settings.clone();
-                self.spawn_model(move || (ModelTask::Check, agent::check(&settings)));
+                self.spawn_model(move || {
+                    (ModelTask::Check(settings.provider), agent::check(&settings))
+                });
             }
             Command::RetryCodex => {
                 if let Some(key) = self.last_failed.take() {
@@ -3220,7 +3222,7 @@ impl Worker {
             let _ = send.send(task());
         });
         self.model = Some(receive);
-        self.codex = "Codex meşgul".into();
+        self.codex = "Ajan meşgul".into();
     }
 
     fn schedule(&mut self) -> bool {
@@ -3389,7 +3391,7 @@ impl Worker {
         let Some(operator) = self.local.operator.as_ref() else {
             return false;
         };
-        if !self.local.settings.workspace_jobs {
+        if !self.local.settings.workspace_enabled() {
             return false;
         }
         for (host, link) in self.local.hosts.iter().filter(|(_, link)| link.online) {
@@ -3845,7 +3847,7 @@ impl Worker {
 
     fn schedule_automation(&mut self) -> bool {
         use automation::GoalState;
-        if !self.local.settings.workspace_jobs {
+        if !self.local.settings.workspace_enabled() {
             return false;
         }
         let available = |selection: &Selection, actor: &str, source: i64| {
@@ -4408,7 +4410,7 @@ impl Worker {
 
     fn workspace_authorized(&self, job: &WorkspaceJob) -> bool {
         self.identity.card.data.role == Role::Agent
-            && self.local.settings.workspace_jobs
+            && self.local.settings.workspace_enabled()
             && self.workspace_source_valid(job)
             && self
                 .local
@@ -5096,12 +5098,13 @@ impl Worker {
                     self.notice = Some(format!("{error:#}"));
                 }
             },
-            ModelTask::Check => {
+            ModelTask::Check(provider) => {
                 if let Err(error) = status {
-                    self.codex = "Codex bağlantısı hatalı".into();
+                    self.codex = format!("{} bağlantısı hatalı", provider.label());
                     self.notice = Some(error.to_string());
                 } else {
-                    self.notice = Some("Codex deneme yanıtı alındı.".into());
+                    self.codex = format!("{} bağlantısı hazır", provider.label());
+                    self.notice = Some(format!("{} deneme yanıtı alındı.", provider.label()));
                 }
             }
             ModelTask::GroupReview {
