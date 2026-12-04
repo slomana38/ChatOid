@@ -1,7 +1,7 @@
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     fs,
-    io::Read,
+    io::{Read, Write},
     net::SocketAddr,
     path::PathBuf,
     sync::{Arc, Mutex, mpsc},
@@ -17,7 +17,7 @@ use uuid::Uuid;
 
 use crate::{
     agent::{self, Settings},
-    identity::{Card, Identity, Role, Signed, encode, pack, unpack, write_new},
+    identity::{AgentProvider, Card, Identity, Role, Signed, encode, pack, unpack, write_new},
     local_file::{open_regular, read_bounded},
     protocol::*,
     transport::{self, Connection, RemoteError, RunningHost},
@@ -60,6 +60,8 @@ pub struct Link {
     pub address: HostAddress,
     cursor: i64,
     pub rooms: Vec<Room>,
+    #[serde(default)]
+    pub room_backups: BTreeMap<Uuid, RoomBackup>,
     pub requests: Vec<Request>,
     pub messages: BTreeMap<i64, Message>,
     pub queue: Vec<Pending>,
@@ -103,6 +105,7 @@ impl Link {
             address,
             cursor: 0,
             rooms: vec![],
+            room_backups: BTreeMap::new(),
             requests: vec![],
             messages: BTreeMap::new(),
             queue: vec![],
@@ -177,6 +180,11 @@ pub struct Local {
     pub tailscale_only: bool,
     pub host_autostart: Option<bool>,
     pub saved_hosts: BTreeMap<String, HostAddress>,
+    pub oid_directory: Option<HostAddress>,
+    pub oid_port: Option<u16>,
+    pub background_receive: bool,
+    #[serde(skip)]
+    pub online_peer: Option<String>,
     #[serde(skip)]
     pub vpn_issue: Option<String>,
     pub settings: Settings,
@@ -475,7 +483,15 @@ pub enum Command {
         code: String,
     },
     ShareContact,
+    ConfigureDirectory(String),
+    AddByOid(String),
+    WatchPeer(Option<String>),
+    BackgroundReceive(bool),
+    EndForeground,
     EndFriendship(Selection),
+    RequestHostBackup(Selection),
+    AcceptHostBackup(Selection),
+    RemoveHostBackup(Selection),
     CreateGroup {
         id: Uuid,
         name: String,
@@ -511,6 +527,7 @@ pub enum Command {
     Remove(Selection, String),
     Close(Selection),
     Retry(Selection, Uuid),
+    RetryDelivery(Selection, i64),
     CancelSend(Selection, Uuid),
     Settings(Settings),
     SignInCodex(String),
@@ -680,6 +697,63 @@ pub struct Session {
 
 impl Session {
     pub fn new(path: PathBuf, identity: Identity, inbox: Option<PathBuf>) -> Result<Self> {
+        Self::open(path, identity, inbox, true)
+    }
+
+    pub(crate) fn stop_background(dir: &std::path::Path) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
+        }
+        let lock = background_lock(dir)?;
+        if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
+            return Ok(());
+        }
+        fs::write(dir.join(".background-stop"), [])?;
+        let until = Instant::now() + Duration::from_secs(8);
+        while Instant::now() < until {
+            if fs2::FileExt::try_lock_exclusive(&lock).is_ok() {
+                return Ok(());
+            }
+            thread::sleep(Duration::from_millis(100));
+        }
+        anyhow::bail!("Arka plandaki ChatOid oturumu henüz kapanmadı")
+    }
+
+    pub(crate) fn run_background(
+        path: PathBuf,
+        identity: Identity,
+        inbox: Option<PathBuf>,
+    ) -> Result<()> {
+        let dir = path.join(identity.id());
+        let lock = background_lock(&dir)?;
+        fs2::FileExt::try_lock_exclusive(&lock).context("Arka plan oturumu zaten açık")?;
+        let stop = dir.join(".background-stop");
+        match fs::remove_file(&stop) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        let mut session = Self::open(path, identity, inbox, false)?;
+        while !stop.exists() {
+            match session.receive.recv_timeout(Duration::from_millis(200)) {
+                Ok(view) if !view.local.background_receive => break,
+                Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                _ => {}
+            }
+        }
+        // Disconnect input, then wait until the worker has dropped the listener
+        // and released the profile lock before returning it to the desktop.
+        session.send = mpsc::channel().0;
+        while session.receive.recv().is_ok() {}
+        Ok(())
+    }
+
+    fn open(
+        path: PathBuf,
+        identity: Identity,
+        inbox: Option<PathBuf>,
+        foreground: bool,
+    ) -> Result<Self> {
         let dir = path.join(identity.id());
         let mut directory = fs::DirBuilder::new();
         directory.recursive(true);
@@ -695,12 +769,22 @@ impl Session {
             .create(true)
             .truncate(false)
             .open(dir.join(".session.lock"))?;
-        fs2::FileExt::try_lock_exclusive(&lock)
-            .context("Bu hesap başka bir ChatOid penceresinde açık")?;
+        let until = Instant::now() + Duration::from_secs(8);
+        loop {
+            match fs2::FileExt::try_lock_exclusive(&lock) {
+                Ok(()) => break,
+                Err(_) if !foreground && Instant::now() < until => {
+                    thread::sleep(Duration::from_millis(100))
+                }
+                Err(error) => {
+                    return Err(error).context("Bu hesap başka bir ChatOid penceresinde açık");
+                }
+            }
+        }
         let inbox = inbox.filter(|root| fs::create_dir_all(root.join(identity.id())).is_ok());
         let db = Database::open(dir.join("client.sqlite3"))?;
         db.execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS client(id INTEGER PRIMARY KEY, data TEXT NOT NULL);")?;
-        let local = db
+        let mut local: Local = db
             .query_row("SELECT data FROM client WHERE id=1", [], |r| {
                 r.get::<_, String>(0)
             })
@@ -709,6 +793,16 @@ impl Session {
             .map(serde_json::from_str)
             .transpose()?
             .unwrap_or_default();
+        if local.oid_port.is_none() {
+            local.oid_port = Some(
+                local
+                    .bind
+                    .map_or_else(|| identity.card.data.oid_port(), |bind| bind.port()),
+            );
+        }
+        if let Some(provider) = enrolled_provider(&identity) {
+            local.settings.provider = provider;
+        }
         let (send, input) = mpsc::channel();
         let (output, receive) = mpsc::channel();
         let transfers = Arc::new(Mutex::new(Transfers::default()));
@@ -725,6 +819,10 @@ impl Session {
                     local,
                     connections: HashMap::new(),
                     running: None,
+                    foreground,
+                    directory: None,
+                    next_directory: Instant::now(),
+                    watched_peer: None,
                     notice: None,
                     copy: None,
                     codex: "Codex bekliyor".into(),
@@ -772,6 +870,24 @@ impl Session {
     }
 }
 
+fn enrolled_provider(identity: &Identity) -> Option<agent::Provider> {
+    let provider = identity.agent_profile()?.origin.as_ref()?.provider;
+    Some(match provider {
+        AgentProvider::Codex => agent::Provider::Codex,
+        AgentProvider::Antigravity => agent::Provider::Antigravity,
+        AgentProvider::ClaudeCode => agent::Provider::ClaudeCode,
+    })
+}
+
+fn background_lock(dir: &std::path::Path) -> std::io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join(".background.lock"))
+}
+
 struct Worker {
     db: Database,
     dir: PathBuf,
@@ -780,6 +896,10 @@ struct Worker {
     local: Local,
     connections: HashMap<String, Connection>,
     running: Option<RunningHost>,
+    foreground: bool,
+    directory: Option<Connection>,
+    next_directory: Instant,
+    watched_peer: Option<String>,
     notice: Option<String>,
     copy: Option<String>,
     codex: String,
@@ -852,69 +972,75 @@ impl Worker {
             }
             if next <= Instant::now() {
                 self.maintain_tailscale();
+                self.maintain_directory();
                 self.poll();
-                self.publish_workspace_activity();
+                if self.foreground {
+                    self.publish_workspace_activity();
+                }
                 next = Instant::now() + Duration::from_secs(2);
                 edited = true;
             }
-            if self.receive_upload() | self.receive_model() {
-                edited = true;
-            }
-            #[cfg(any(windows, target_os = "linux"))]
-            if self.deliver_task_desktop() {
-                edited = true;
-            }
-            if self.admit_messages() {
-                edited = true;
-            }
-            if self.advance_automation_commands() {
-                edited = true;
-            }
-            if self.advance_workspace_control() {
-                edited = true;
-            }
-            if self.advance_workspace_question() {
-                edited = true;
-            }
-            if self.advance_workspace_steering() {
-                edited = true;
-            }
-            let progress = self
-                .workspace_progress
-                .as_ref()
-                .and_then(|progress| progress.lock().ok().map(|value| value.clone()));
-            if self.local.workspace_progress != progress {
-                if let Some(id) = self.workspace_cancel.as_ref().map(|(id, _)| *id)
-                    && let Some(report) = &progress
-                {
-                    self.checkpoint_workspace(id, report);
-                    self.local
-                        .workspace_reports
-                        .insert(id, Arc::new(report.clone()));
-                }
-                self.local.workspace_progress = progress;
-                edited = true;
-            }
-            let approval = self.task_tools.as_ref().and_then(|gate| gate.pending());
-            if self.local.task_approval != approval {
-                self.local.task_approval = approval;
-                edited = true;
-            }
-            #[cfg(any(windows, target_os = "linux"))]
-            {
-                let active = self.task_tools.as_ref().and_then(|tools| tools.window());
-                let request = self
-                    .task_tools
-                    .as_ref()
-                    .and_then(|tools| tools.window_request());
-                if self.local.desktop_active != active || self.local.desktop_request != request {
-                    self.local.desktop_active = active;
-                    self.local.desktop_request = request;
+            if self.foreground {
+                if self.receive_upload() | self.receive_model() {
                     edited = true;
                 }
-            }
-            if self.schedule() {
-                edited = true;
+                #[cfg(any(windows, target_os = "linux"))]
+                if self.deliver_task_desktop() {
+                    edited = true;
+                }
+                if self.admit_messages() {
+                    edited = true;
+                }
+                if self.advance_automation_commands() {
+                    edited = true;
+                }
+                if self.advance_workspace_control() {
+                    edited = true;
+                }
+                if self.advance_workspace_question() {
+                    edited = true;
+                }
+                if self.advance_workspace_steering() {
+                    edited = true;
+                }
+                let progress = self
+                    .workspace_progress
+                    .as_ref()
+                    .and_then(|progress| progress.lock().ok().map(|value| value.clone()));
+                if self.local.workspace_progress != progress {
+                    if let Some(id) = self.workspace_cancel.as_ref().map(|(id, _)| *id)
+                        && let Some(report) = &progress
+                    {
+                        self.checkpoint_workspace(id, report);
+                        self.local
+                            .workspace_reports
+                            .insert(id, Arc::new(report.clone()));
+                    }
+                    self.local.workspace_progress = progress;
+                    edited = true;
+                }
+                let approval = self.task_tools.as_ref().and_then(|gate| gate.pending());
+                if self.local.task_approval != approval {
+                    self.local.task_approval = approval;
+                    edited = true;
+                }
+                #[cfg(any(windows, target_os = "linux"))]
+                {
+                    let active = self.task_tools.as_ref().and_then(|tools| tools.window());
+                    let request = self
+                        .task_tools
+                        .as_ref()
+                        .and_then(|tools| tools.window_request());
+                    if self.local.desktop_active != active || self.local.desktop_request != request
+                    {
+                        self.local.desktop_active = active;
+                        self.local.desktop_request = request;
+                        edited = true;
+                    }
+                }
+                if self.schedule() {
+                    edited = true;
+                }
             }
             if edited && !self.publish(&output) {
                 break;
@@ -958,7 +1084,8 @@ impl Worker {
             self.running.is_none(),
             "Adresi değiştirmek için önce hostu durdur"
         );
-        let running = transport::start(&self.dir, bind, &self.identity)?;
+        let running =
+            transport::start_host(&self.dir, bind, &self.identity, false, self.foreground)?;
         self.add_link(running.address.clone())?;
         self.retry_after.remove(&running.address.pin);
         self.local.own_pin = Some(running.address.pin.clone());
@@ -997,6 +1124,202 @@ impl Worker {
         if tailscale {
             self.notice = Some("Özel VPN üzerinden sohbetler açık.".into());
         }
+        Ok(())
+    }
+
+    fn directory_call<T: serde::de::DeserializeOwned>(&mut self, action: Action) -> Result<T> {
+        let address = self
+            .local
+            .oid_directory
+            .as_ref()
+            .context("OID dizini Bağlantılar bölümünde ayarlanmalı")?;
+        if self
+            .directory
+            .as_ref()
+            .is_none_or(|client| &client.address != address)
+        {
+            self.directory = Some(Connection::new(address.clone())?);
+        }
+        self.directory
+            .as_mut()
+            .expect("directory connected")
+            .call(&self.identity, action)
+    }
+
+    fn directory_bind(&self) -> Result<SocketAddr> {
+        let directory = self
+            .local
+            .oid_directory
+            .as_ref()
+            .context("OID dizini gerekli")?;
+        let socket = std::net::UdpSocket::bind((std::net::Ipv6Addr::UNSPECIFIED, 0))?;
+        // Selecting an interface through the OS routing table sends no datagram.
+        socket.connect(directory.socket)?;
+        let mut local = socket.local_addr()?;
+        ensure!(
+            local.is_ipv6() && allowed_ip(local.ip()),
+            "Dizine erişebilen bir IPv6 adresi gerekli"
+        );
+        local.set_port(
+            self.local
+                .oid_port
+                .unwrap_or_else(|| self.identity.card.data.oid_port()),
+        );
+        Ok(local)
+    }
+
+    fn publish_directory(&mut self) -> Result<()> {
+        let bind = self.directory_bind()?;
+        self.change_connection(bind)?;
+        self.local.oid_port = Some(bind.port());
+        let host = self
+            .running
+            .as_ref()
+            .context("IPv6 bağlantısı açılamadı")?
+            .address
+            .clone();
+        let route = self.identity.sign(
+            "contact-route",
+            ContactRoute {
+                card: self.identity.card.clone(),
+                host,
+                expires: now() + ROUTE_LEASE,
+            },
+        )?;
+        self.directory_call::<Value>(Action::PublishOid {
+            entry: Box::new(DirectoryEntry {
+                route,
+                online: self.foreground,
+            }),
+        })?;
+        Ok(())
+    }
+
+    fn maintain_directory(&mut self) {
+        if self.local.oid_directory.is_none() || self.next_directory > Instant::now() {
+            return;
+        }
+        self.next_directory = Instant::now() + Duration::from_secs(15);
+        if self.local.host_autostart.unwrap_or(true) {
+            let _ = self.publish_directory();
+        }
+        self.refresh_presence();
+    }
+
+    fn refresh_presence(&mut self) {
+        self.local.online_peer = None;
+        let Some(peer) = self
+            .watched_peer
+            .clone()
+            .filter(|_| self.local.oid_directory.is_some())
+        else {
+            return;
+        };
+        let oid = self
+            .local
+            .contacts
+            .get(&peer)
+            .map(|card| card.data.oid())
+            .or_else(|| {
+                self.local
+                    .hosts
+                    .values()
+                    .flat_map(|link| &link.rooms)
+                    .flat_map(|room| &room.members)
+                    .find(|card| card.data.key == peer)
+                    .map(|card| card.data.oid())
+            });
+        if let Some(oid) = oid
+            && let Ok(Some(entry)) =
+                self.directory_call::<Option<DirectoryEntry>>(Action::ResolveOid { oid })
+            && entry.online
+            && entry.route.data.card.data.key == peer
+            && ContactRoute::validate(&entry.route).is_ok()
+            && self.verify_online(entry.route.data.host)
+        {
+            self.local.online_peer = Some(peer);
+        }
+    }
+
+    fn verify_online(&mut self, address: HostAddress) -> bool {
+        let pin = address.pin.clone();
+        self.add_link(address)
+            .and_then(|()| self.call::<bool>(&pin, Action::PeerOnline))
+            .unwrap_or(false)
+    }
+
+    fn locate_peer_host(&mut self, pin: &str) -> Result<()> {
+        if self.local.oid_directory.is_none() || self.local.own_pin.as_deref() == Some(pin) {
+            return Ok(());
+        }
+        if let Some(entry) = self
+            .directory_call::<Option<DirectoryEntry>>(Action::ResolvePeerHost { pin: pin.into() })?
+        {
+            ContactRoute::validate(&entry.route)?;
+            let route = entry.route.data;
+            ensure!(route.host.pin == pin, "Dizin host kimliği uyuşmuyor");
+            if let Some(owner) = self.local.host_owner(pin, self.identity.id()) {
+                ensure!(
+                    owner.data.key == route.card.data.key,
+                    "Dizin hesap kimliği uyuşmuyor"
+                );
+            }
+            self.add_link(route.host)?;
+        }
+        Ok(())
+    }
+
+    fn add_by_oid(&mut self, input: String) -> Result<()> {
+        let oid = input.trim().to_ascii_uppercase();
+        ensure!(valid_oid(&oid), "OID dört büyük harf ve altı rakam içerir");
+        ensure!(
+            oid != self.identity.card.data.oid(),
+            "Kendi hesabına istek gönderemezsin"
+        );
+        let entry = self
+            .directory_call::<Option<DirectoryEntry>>(Action::ResolveOid { oid: oid.clone() })?
+            .context(OFFLINE_REQUEST)?;
+        let route = entry.route;
+        ContactRoute::validate(&route)?;
+        ensure!(
+            route.data.card.data.oid() == oid,
+            "Dizin OID kimliği uyuşmuyor"
+        );
+        ensure!(entry.online, "{OFFLINE_REQUEST}");
+        ensure!(
+            self.verify_online(route.data.host.clone()),
+            "{OFFLINE_REQUEST}"
+        );
+        self.publish_directory()?;
+        let key = route.data.card.data.key.clone();
+        ensure!(
+            self.local.pending_contact_tickets.contains_key(&key)
+                || !self.local.already_requested(self.identity.id(), &key),
+            "Bu hesapla zaten bir sohbet veya istek var"
+        );
+        let ticket = self.offer_contact(&route)?;
+        let result = self.call::<Value>(
+            &route.data.host.pin,
+            Action::DeliverIntroduction {
+                route: Box::new(route.clone()),
+                ticket: ticket.clone(),
+            },
+        );
+        if let Err(error) = result {
+            if error.downcast_ref::<RemoteError>().is_some() {
+                let _ = self.call::<Value>(
+                    &ticket.host.pin,
+                    Action::CancelIntroduction { id: ticket.id },
+                );
+                self.local.tickets.remove(&ticket.id);
+                self.local.pending_contact_tickets.remove(&key);
+            }
+            return Err(error);
+        }
+        self.local.pending_contact_tickets.remove(&key);
+        self.local.contacts.insert(key.clone(), route.data.card);
+        self.local.saved_hosts.insert(key, route.data.host);
+        self.notice = Some("Arkadaşlık isteği gönderildi.".into());
         Ok(())
     }
 
@@ -1187,6 +1510,7 @@ impl Worker {
         let link = self.local.hosts.get_mut(pin).expect("link present");
         link.cursor = sync.cursor;
         link.rooms = sync.rooms;
+        link.room_backups = sync.room_backups;
         link.requests = sync.requests;
         link.receipts = sync.receipts;
         link.attachments = sync.supports_attachments;
@@ -1292,20 +1616,89 @@ impl Worker {
                 .avatars
                 .insert(actor, photo);
         }
+        if let Err(error) = self.refresh_room_backup(pin) {
+            self.notice
+                .get_or_insert_with(|| format!("Sohbet yedeği kaydedilemedi. {error:#}"));
+        }
+        Ok(())
+    }
+
+    fn refresh_room_backup(&mut self, pin: &str) -> Result<()> {
+        let Some(running) = &self.running else {
+            return Ok(());
+        };
+        let dir = self.dir.join("room-backups");
+        let Some((room, revision, path)) = self.local.hosts[pin]
+            .room_backups
+            .iter()
+            .filter(|(_, backup)| {
+                backup.actor == self.identity.id()
+                    && backup.address.as_ref() == Some(&running.address)
+            })
+            .find_map(|(&room, backup)| {
+                let path = dir.join(format!("{pin}-{room}.json"));
+                (backup.saved_revision != Some(backup.revision) || !path.is_file()).then_some((
+                    room,
+                    backup.revision,
+                    path,
+                ))
+            })
+        else {
+            return Ok(());
+        };
+        let snapshot: RoomBackupSnapshot = self.call(pin, Action::FetchHostBackup { room })?;
+        ensure!(
+            snapshot.room.id == room
+                && !snapshot.room.group
+                && snapshot.revision >= revision
+                && snapshot
+                    .room
+                    .members
+                    .iter()
+                    .any(|actor| actor.data.key == self.identity.id()),
+            "Yedek sohbet bilgisi uyuşmuyor"
+        );
+        fs::create_dir_all(&dir)?;
+        let mut file = tempfile::NamedTempFile::new_in(&dir)?;
+        serde_json::to_writer(&mut file, &snapshot)?;
+        file.flush()?;
+        file.as_file().sync_all()?;
+        file.persist(path).map_err(|error| error.error)?;
+        self.call::<Value>(
+            pin,
+            Action::ConfirmHostBackup {
+                room,
+                revision: snapshot.revision,
+            },
+        )?;
+        if let Some(backup) = self
+            .local
+            .hosts
+            .get_mut(pin)
+            .and_then(|link| link.room_backups.get_mut(&room))
+        {
+            backup.saved_revision = Some(snapshot.revision);
+        }
         Ok(())
     }
 
     fn publication(&self, share_device: bool) -> Result<ProfilePublication> {
+        let mut agent = self.identity.agent_profile().cloned();
+        let origin = agent.as_mut().and_then(|agent| agent.origin.take());
         let profile = PublicProfile {
-            display_name: self
-                .local
-                .display_name
-                .clone()
-                .unwrap_or_else(|| self.identity.card.data.name.clone()),
-            agent: self.identity.agent_profile().cloned(),
+            display_name: if self.identity.card.data.role == Role::Agent {
+                self.identity.display_name()
+            } else {
+                self.local
+                    .display_name
+                    .clone()
+                    .unwrap_or_else(|| self.identity.display_name())
+            },
+            agent,
         };
         let device = if share_device {
-            Some(self.identity.sign("device-summary", self.device.clone())?)
+            let device = origin.map_or_else(|| self.device.clone(), |origin| origin.device);
+            Some(self.identity.sign("device-summary", device)?)
         } else {
             None
         };
@@ -1385,6 +1778,7 @@ impl Worker {
                     }
                 }
                 Err(error) => {
+                    let _ = self.locate_peer_host(&pin);
                     let link = self.local.hosts.get_mut(&pin).expect("link present");
                     link.connection_failed(&error);
                     self.retry_after
@@ -1553,7 +1947,7 @@ impl Worker {
                         from: self.identity.id().into(),
                         to: target.clone(),
                         room: None,
-                        expires: route.data.expires.min(now() + INVITE_LIFETIME),
+                        expires: now() + INVITE_LIFETIME,
                     },
                 )?;
                 self.local
@@ -2137,8 +2531,14 @@ impl Worker {
         )
     }
 
-    fn redeem(&mut self, ticket: Ticket) -> Result<()> {
+    fn redeem(&mut self, mut ticket: Ticket) -> Result<()> {
         let pin = ticket.host.pin.clone();
+        if self.locate_peer_host(&pin).is_ok()
+            && self.local.oid_directory.is_some()
+            && let Some(link) = self.local.hosts.get(&pin)
+        {
+            ticket.host = link.address.clone();
+        }
         let mut connection = Connection::new(ticket.host.clone())?;
         let request: Request = connection.call(
             &self.identity,
@@ -2823,6 +3223,49 @@ impl Worker {
                     .into(),
                 );
             }
+            Command::ConfigureDirectory(code) => {
+                if code.trim().is_empty() {
+                    self.local.oid_directory = None;
+                    self.local.online_peer = None;
+                    self.directory = None;
+                } else {
+                    let address: HostAddress = unpack("directory", &code)?;
+                    address.check()?;
+                    ensure!(
+                        address.socket.is_ipv6(),
+                        "OID dizini IPv6 adresi gerektirir"
+                    );
+                    let mut client = Connection::new(address.clone())?;
+                    client.call::<Option<DirectoryEntry>>(
+                        &self.identity,
+                        Action::ResolveOid {
+                            oid: self.identity.card.data.oid(),
+                        },
+                    )?;
+                    self.local.oid_directory = Some(address);
+                    self.local.tailscale_only = false;
+                    self.local.host_autostart = Some(true);
+                    self.directory = Some(client);
+                    self.save()?;
+                    self.publish_directory()?;
+                    self.refresh_presence();
+                    self.notice = Some("OID dizinine bağlandı.".into());
+                }
+            }
+            Command::AddByOid(oid) => self.add_by_oid(oid)?,
+            Command::WatchPeer(peer) => {
+                self.watched_peer = peer;
+                self.refresh_presence();
+            }
+            Command::BackgroundReceive(enabled) => {
+                self.local.background_receive = enabled;
+            }
+            Command::EndForeground => {
+                self.foreground = false;
+                if let Some(host) = &self.running {
+                    host.set_foreground(false);
+                }
+            }
             Command::ShareContact => {
                 self.ensure_saved_host_running()?;
                 let host = if let Some(running) = &self.running {
@@ -2858,6 +3301,59 @@ impl Worker {
                     self.local.removals.push(selection);
                 }
                 self.notice = Some("Arkadaşlığı kaldırma bekliyor.".into());
+            }
+            Command::RequestHostBackup(selection) => {
+                let peer = self
+                    .local
+                    .hosts
+                    .get(&selection.host)
+                    .and_then(|link| link.rooms.iter().find(|room| room.id == selection.room))
+                    .and_then(|room| {
+                        room.members
+                            .iter()
+                            .find(|member| member.data.key != self.identity.id())
+                    })
+                    .context("Bire bir sohbet bulunamadı")?
+                    .data
+                    .key
+                    .clone();
+                self.call::<Value>(
+                    &selection.host,
+                    Action::RequestHostBackup {
+                        room: selection.room,
+                        peer,
+                    },
+                )?;
+                self.refresh(&selection.host)?;
+                self.notice = Some("Yedek host isteği gönderildi.".into());
+            }
+            Command::AcceptHostBackup(selection) => {
+                self.ensure_saved_host_running()?;
+                let address = self
+                    .running
+                    .as_ref()
+                    .context("Yedeklik için bu cihazda hostu aç")?
+                    .address
+                    .clone();
+                self.call::<Value>(
+                    &selection.host,
+                    Action::AcceptHostBackup {
+                        room: selection.room,
+                        address,
+                    },
+                )?;
+                self.refresh(&selection.host)?;
+                self.notice = Some("Yedek host adresi kaydedildi.".into());
+            }
+            Command::RemoveHostBackup(selection) => {
+                self.call::<Value>(
+                    &selection.host,
+                    Action::RemoveHostBackup {
+                        room: selection.room,
+                    },
+                )?;
+                self.refresh(&selection.host)?;
+                self.notice = Some("Yedek host ataması kaldırıldı.".into());
             }
             Command::CreateGroup { id, name, bind } => {
                 if self.running.is_none() {
@@ -2971,6 +3467,10 @@ impl Worker {
                 });
             }
             Command::SetDisplayName(name) => {
+                ensure!(
+                    self.identity.card.data.role == Role::Human,
+                    "Ajan adı sağlayıcı ve cihazdan oluşturulur"
+                );
                 let name = name.trim();
                 crate::identity::validate_name(name)?;
                 self.local.display_name = Some(name.to_owned());
@@ -3130,6 +3630,25 @@ impl Worker {
                 }
                 self.notice = Some("Dosya gönderimi iptal edildi.".into());
             }
+            Command::RetryDelivery(s, seq) => {
+                let message = self
+                    .local
+                    .hosts
+                    .get(&s.host)
+                    .and_then(|link| link.messages.get(&seq))
+                    .context("Mesaj bulunamadı")?;
+                ensure!(
+                    message.room == s.room
+                        && message.author.data.key == self.identity.id()
+                        && !message.withdrawn,
+                    "Bu mesaj yeniden gönderilemez"
+                );
+                self.locate_peer_host(&s.host)?;
+                self.retry_after.remove(&s.host);
+                self.refresh(&s.host)?;
+                self.flush(&s.host)?;
+                self.notice = Some("Mesaj teslimi yeniden denetleniyor.".into());
+            }
             Command::Retry(s, id) => {
                 if let Some(pending) = self
                     .local
@@ -3143,6 +3662,11 @@ impl Worker {
                 self.flush(&s.host)?;
             }
             Command::Settings(settings) => {
+                ensure!(
+                    enrolled_provider(&self.identity)
+                        .is_none_or(|provider| provider == settings.provider),
+                    "Sohbet sağlayıcısı ajan profiline bağlı"
+                );
                 settings.validated_skill_roots()?;
                 if settings.task_model != self.local.settings.task_model
                     && let Some(choice) = &settings.task_model
@@ -5631,6 +6155,158 @@ mod tests {
                 return Ok(view);
             }
         }
+    }
+
+    #[test]
+    fn oid_friendship_receives_in_background_without_online_presence() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let directory_key = Identity::generate(Role::Agent, "directory", "Directory")?;
+        let directory = transport::start_directory(
+            &root.path().join("directory"),
+            "[::1]:0".parse()?,
+            &directory_key,
+        )?;
+        let code = pack("directory", &directory.address)?;
+        let profiles = root.path().join("profiles");
+        let alice = Identity::generate(Role::Human, "alice", "Alice")?;
+        let bob = Identity::generate(Role::Human, "bobby", "Bob")?;
+        let alice_ui = Session::new(profiles.clone(), alice.clone(), None)?;
+        let bob_ui = Session::new(profiles.clone(), bob.clone(), None)?;
+        for session in [&alice_ui, &bob_ui] {
+            session
+                .send
+                .send(Command::ConnectNetwork(BindTarget::Address(
+                    "[::1]:0".parse()?,
+                )))?;
+            wait(session, |view| view.host.is_some())?;
+            session
+                .send
+                .send(Command::ConfigureDirectory(code.clone()))?;
+            wait(session, |view| {
+                view.notice.as_deref() == Some("OID dizinine bağlandı.")
+            })?;
+        }
+        alice_ui.send.send(Command::AddByOid(bob.card.data.oid()))?;
+        let sender = wait(&alice_ui, |view| {
+            view.notice.as_deref() == Some("Arkadaşlık isteği gönderildi.")
+        })?;
+        let host = sender.host.context("Alice listener unavailable")?;
+        let receiver = wait(&bob_ui, |view| {
+            view.local
+                .hosts
+                .get(&host.pin)
+                .is_some_and(|link| !link.requests.is_empty())
+        })?;
+        let request = receiver.local.hosts[&host.pin].requests[0].clone();
+        let selection = Selection {
+            host: host.pin.clone(),
+            room: request.terms.data.id,
+        };
+        assert!(request.terms.data.expires > now() + ROUTE_LEASE);
+        bob_ui
+            .send
+            .send(Command::Decide(host.pin.clone(), Box::new(request), true))?;
+        wait(&alice_ui, |view| {
+            view.local.hosts[&host.pin]
+                .rooms
+                .iter()
+                .any(|room| room.id == selection.room)
+        })?;
+        alice_ui
+            .send
+            .send(Command::WatchPeer(Some(bob.id().to_owned())))?;
+        wait(&alice_ui, |view| {
+            view.local.online_peer.as_deref() == Some(bob.id())
+        })?;
+
+        let bob_host = receiver.host.context("Bob listener unavailable")?;
+        bob_ui.send.send(Command::BackgroundReceive(true))?;
+        wait(&bob_ui, |view| view.local.background_receive)?;
+        bob_ui.send.send(Command::EndForeground)?;
+        drop(bob_ui);
+        let background_profiles = profiles.clone();
+        let background_identity = bob.clone();
+        let worker = thread::spawn(move || {
+            Session::run_background(background_profiles, background_identity, None)
+        });
+        let operation = (|| -> Result<()> {
+            let until = Instant::now() + Duration::from_secs(12);
+            let third = Identity::generate(Role::Human, "charlie", "Charlie")?;
+            let mut client = Connection::new(bob_host.clone())?;
+            let mut registry = Connection::new(directory.address.clone())?;
+            let route = loop {
+                let entry: Option<DirectoryEntry> = registry.call(
+                    &third,
+                    Action::ResolveOid {
+                        oid: bob.card.data.oid(),
+                    },
+                )?;
+                if let Some(entry) = entry
+                    && !entry.online
+                    && client
+                        .call::<bool>(&third, Action::PeerOnline)
+                        .is_ok_and(|online| !online)
+                {
+                    break entry.route;
+                }
+                ensure!(
+                    Instant::now() < until,
+                    "Background listener did not become available"
+                );
+                thread::sleep(Duration::from_millis(100));
+            };
+            let ticket = Ticket {
+                host: host.clone(),
+                id: Uuid::new_v4(),
+                code: "unused".into(),
+                grant: None,
+            };
+            let refusal = client
+                .call::<Value>(
+                    &third,
+                    Action::DeliverIntroduction {
+                        route: Box::new(route),
+                        ticket,
+                    },
+                )
+                .expect_err("offline account must reject friendship introductions");
+            assert!(refusal.to_string().contains(OFFLINE_REQUEST));
+
+            alice_ui
+                .send
+                .send(Command::WatchPeer(Some(bob.id().to_owned())))?;
+            wait(&alice_ui, |view| view.local.online_peer.is_none())?;
+            let text = "Arka planda teslim";
+            alice_ui.send.send(Command::SendDraft(
+                selection.clone(),
+                Uuid::new_v4(),
+                text.into(),
+                None,
+                None,
+            ))?;
+            wait(&alice_ui, |view| {
+                let link = &view.local.hosts[&host.pin];
+                link.last(selection.room).is_some_and(|message| {
+                    message.text == text
+                        && link.receipts.iter().any(|receipt| {
+                            receipt.actor == bob.id()
+                                && receipt.delivered >= message.seq
+                                && receipt.read < message.seq
+                        })
+                })
+            })?;
+            Ok(())
+        })();
+        Session::stop_background(&profiles.join(bob.id()))?;
+        worker.join().expect("background worker must finish")?;
+        operation?;
+        let bob_ui = Session::new(profiles.clone(), bob, None)?;
+        wait(&bob_ui, |view| {
+            view.local.hosts[&host.pin]
+                .last(selection.room)
+                .is_some_and(|message| message.text == "Arka planda teslim")
+        })?;
+        Ok(())
     }
 
     #[test]

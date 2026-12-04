@@ -1052,6 +1052,126 @@ fn single_contact_link_delivers_and_ending_friendship_invalidates_old_proof() ->
 }
 
 #[test]
+fn host_backup_requires_consent_and_copies_only_the_selected_chat() -> Result<()> {
+    use chatoid::protocol::{Attachment, RoomBackupSnapshot};
+
+    let sender = human()?;
+    let recipient = Identity::generate(Role::Human, "duru", "Duru")?;
+    let outsider = Identity::generate(Role::Human, "konuk", "Konuk")?;
+    let (_source_dir, source_host, mut source) = host(&sender)?;
+    let (_target_dir, target_host, _) = host(&recipient)?;
+    let mut guest = Connection::new(source_host.address.clone())?;
+    let mut unrelated = Connection::new(source_host.address.clone())?;
+    let (_, ticket) = source.offer(&sender, recipient.card.clone(), None)?;
+    let pending = redeem(&mut guest, &recipient, &ticket)?;
+    decide(&mut guest, &recipient, &pending, true, None)?;
+    let room = pending.terms.data.id;
+    let group = Uuid::new_v4();
+    source.call::<Uuid>(
+        &sender,
+        Action::Group {
+            id: group,
+            name: "Özel grup".into(),
+        },
+    )?;
+    send(&mut source, &sender, draft(group, "Yedeğe girmemeli", None))?;
+    let mut message = draft(room, "Tek sohbet", None);
+    message.attachment = Some(Attachment {
+        name: "not.txt".into(),
+        data: chatoid::identity::encode(b"Sohbet eki"),
+    });
+    let message = send(&mut source, &sender, message)?;
+
+    let fetch = || Action::FetchHostBackup { room };
+    assert!(
+        guest
+            .call::<RoomBackupSnapshot>(&recipient, fetch())
+            .is_err()
+    );
+    assert!(
+        guest
+            .call::<Value>(
+                &recipient,
+                Action::RequestHostBackup {
+                    room,
+                    peer: sender.id().into()
+                }
+            )
+            .is_err()
+    );
+    source.call::<Value>(
+        &sender,
+        Action::RequestHostBackup {
+            room,
+            peer: recipient.id().into(),
+        },
+    )?;
+    assert!(
+        sync(&mut guest, &recipient, 0)?.room_backups[&room]
+            .address
+            .is_none()
+    );
+    assert!(
+        guest
+            .call::<RoomBackupSnapshot>(&recipient, fetch())
+            .is_err()
+    );
+    guest.call::<Value>(
+        &recipient,
+        Action::AcceptHostBackup {
+            room,
+            address: target_host.address.clone(),
+        },
+    )?;
+    assert!(
+        unrelated
+            .call::<RoomBackupSnapshot>(&outsider, fetch())
+            .is_err()
+    );
+
+    let snapshot = guest.call::<RoomBackupSnapshot>(&recipient, fetch())?;
+    assert_eq!(snapshot.room.id, room);
+    assert_eq!(snapshot.messages.len(), 1);
+    assert_eq!(snapshot.messages[0].text, "Tek sohbet");
+    assert_eq!(snapshot.files.len(), 1);
+    assert_eq!(snapshot.files[0].seq, message.seq);
+    assert_eq!(
+        snapshot.files[0].inline,
+        chatoid::identity::encode(b"Sohbet eki")
+    );
+    guest.call::<Value>(
+        &recipient,
+        Action::ConfirmHostBackup {
+            room,
+            revision: snapshot.revision,
+        },
+    )?;
+    let state = &sync(&mut source, &sender, 0)?.room_backups[&room];
+    assert_eq!(state.address.as_ref(), Some(&target_host.address));
+    assert_eq!(state.saved_revision, Some(state.revision));
+
+    send(
+        &mut source,
+        &sender,
+        draft(room, "Yedeği eskiten mesaj", None),
+    )?;
+    let state = &sync(&mut source, &sender, 0)?.room_backups[&room];
+    assert_ne!(state.saved_revision, Some(state.revision));
+    source.call::<Value>(&sender, Action::RemoveHostBackup { room })?;
+    assert!(
+        !sync(&mut guest, &recipient, 0)?
+            .room_backups
+            .contains_key(&room)
+    );
+    assert!(
+        guest
+            .call::<RoomBackupSnapshot>(&recipient, fetch())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn agent_device_summary_is_returned_only_to_active_friends() -> Result<()> {
     use chatoid::protocol::{DeviceSummary, ProfilePublication, PublicProfile};
     let human = human()?;

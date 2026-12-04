@@ -23,8 +23,8 @@ NAMES = {
     "source": f"{STEM}-source.zip",
 }
 BINARIES = {
-    "windows": ("chatoid.exe", "chatoid-agent.exe"),
-    "linux": ("chatoid", "chatoid-agent"),
+    "windows": ("chatoid.exe", "chatoid-agent.exe", "chatoid-directory.exe"),
+    "linux": ("chatoid", "chatoid-agent", "chatoid-directory"),
 }
 DOCS = ("README.md", "LICENSE")
 

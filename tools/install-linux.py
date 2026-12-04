@@ -13,6 +13,7 @@ APPLICATIONS = (
     ("chatoid", "ChatOid", "Masaüstü sohbet istemcisi", "chatoid.svg"),
     ("chatoid-agent", "ChatOid Ajan", "ChatOid yerel ajan istemcisi", "chatoid-agent.svg"),
 )
+COMMANDS = ("chatoid-directory",)
 
 
 def xdg_data_home(home: Path) -> Path:
@@ -112,6 +113,8 @@ def install() -> tuple[Path, Path]:
     data_home = xdg_data_home(home)
     for binary, *_ in APPLICATIONS:
         desktop_exec_argument(str(bin_home / binary))
+    for binary in COMMANDS:
+        desktop_exec_argument(str(bin_home / binary))
     applications_home = data_home / "applications"
     icons_home = data_home / "icons" / "hicolor" / "scalable" / "apps"
     bin_home.mkdir(parents=True, exist_ok=True)
@@ -126,6 +129,9 @@ def install() -> tuple[Path, Path]:
         installed_icon = icons_home / icon
         atomic_copy(ROOT / "icons" / icon, installed_icon, 0o644)
 
+    for binary in COMMANDS:
+        atomic_copy(ROOT / binary, bin_home / binary, 0o755)
+
     return bin_home, data_home
 
 
@@ -135,7 +141,7 @@ def main() -> int:
     except (OSError, ValueError) as error:
         print(f"ChatOid installation failed: {error}", file=sys.stderr)
         return 1
-    print(f"Installed ChatOid and ChatOid Ajan to {bin_home}")
+    print(f"Installed ChatOid, ChatOid Ajan, and chatoid-directory to {bin_home}")
     print(f"Desktop launchers and icons installed under {data_home}")
     return 0
 

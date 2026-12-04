@@ -57,15 +57,17 @@ class LinuxInstallerTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             INSTALLER.desktop_exec_argument("a\nb")
 
-    def test_release_archive_installs_both_xdg_launchers(self):
+    def test_release_archive_installs_clients_and_directory_command(self):
         with tempfile.TemporaryDirectory(prefix="chatoid install test ") as temp:
             temp = Path(temp)
             binary_dir = temp / "built binaries"
             binary_dir.mkdir()
             app_binary = fixture_binary("sleep")
             agent_binary = fixture_binary("true")
+            directory_binary = fixture_binary("true")
             (binary_dir / "chatoid").write_bytes(app_binary)
             (binary_dir / "chatoid-agent").write_bytes(agent_binary)
+            (binary_dir / "chatoid-directory").write_bytes(directory_binary)
 
             output = temp / "dist"
             subprocess.run(
@@ -131,6 +133,10 @@ class LinuxInstallerTests(unittest.TestCase):
                 self.assertEqual((icons / icon).read_bytes(), (release_root / "icons" / icon).read_bytes())
                 if validator:
                     subprocess.run([validator, str(desktop)], check=True)
+
+            installed_directory = bin_home / "chatoid-directory"
+            self.assertEqual(installed_directory.read_bytes(), directory_binary)
+            self.assertEqual(installed_directory.stat().st_mode & 0o777, 0o755)
 
             if gio:
                 subprocess.run(

@@ -5,7 +5,7 @@ use std::{
     path::Path,
     sync::{
         Arc, Once,
-        atomic::{AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     thread,
     time::Duration,
@@ -99,6 +99,13 @@ pub struct RunningHost {
     pub address: HostAddress,
     handle: Handle<SocketAddr>,
     thread: Option<thread::JoinHandle<()>>,
+    foreground: Arc<AtomicBool>,
+}
+
+impl RunningHost {
+    pub fn set_foreground(&self, foreground: bool) {
+        self.foreground.store(foreground, Ordering::Release);
+    }
 }
 
 impl Drop for RunningHost {
@@ -117,11 +124,30 @@ pub fn ensure_pin(directory: &Path) -> Result<String> {
 }
 
 pub fn start(directory: &Path, bind: SocketAddr, owner: &Identity) -> Result<RunningHost> {
+    start_host(directory, bind, owner, false, true)
+}
+
+pub fn start_directory(
+    directory: &Path,
+    bind: SocketAddr,
+    owner: &Identity,
+) -> Result<RunningHost> {
+    ensure!(bind.is_ipv6(), "OID dizini IPv6 adresi gerektirir");
+    start_host(directory, bind, owner, true, true)
+}
+
+pub(crate) fn start_host(
+    directory: &Path,
+    bind: SocketAddr,
+    owner: &Identity,
+    directory_mode: bool,
+    online: bool,
+) -> Result<RunningHost> {
     ensure!(
         allowed_ip(bind.ip()),
-        "Yerel ağ veya VPN üzerindeki belirli bir IP adresini seç"
+        "Belirli bir IPv6, yerel ağ veya VPN adresi seç"
     );
-    provider();
+    let crypto = provider();
     fs::create_dir_all(directory)?;
     let material = Material::open(&directory.join("host.key"))?;
     let listener = TcpListener::bind(bind).context("Host adresine bağlanılamadı")?;
@@ -130,17 +156,25 @@ pub fn start(directory: &Path, bind: SocketAddr, owner: &Identity) -> Result<Run
         socket: listener.local_addr()?,
         pin: pin(&material.cert)?,
     };
-    let host = Arc::new(Host::open(
-        &directory.join("host.sqlite3"),
-        &owner.card,
-        &address.pin,
-    )?);
+    let mut host = Host::open(&directory.join("host.sqlite3"), &owner.card, &address.pin)?;
+    host.directory_mode = directory_mode;
+    let foreground = Arc::clone(&host.foreground);
+    foreground.store(online, Ordering::Release);
+    let host = Arc::new(host);
     let handle = Handle::new();
     let server_handle = handle.clone();
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;
-    let tls = runtime.block_on(RustlsConfig::from_der(vec![material.cert], material.key))?;
+    let mut tls = rustls::ServerConfig::builder_with_provider(crypto)
+        .with_protocol_versions(&[&rustls::version::TLS13])?
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(material.cert)],
+            rustls::pki_types::PrivatePkcs8KeyDer::from(material.key).into(),
+        )?;
+    tls.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+    let tls = RustlsConfig::from_config(Arc::new(tls));
     let server = {
         let _runtime = runtime.enter();
         axum_server::from_tcp_rustls(listener, tls)?
@@ -160,6 +194,7 @@ pub fn start(directory: &Path, bind: SocketAddr, owner: &Identity) -> Result<Run
         address,
         handle,
         thread: Some(thread),
+        foreground,
     })
 }
 
@@ -244,8 +279,11 @@ impl fmt::Display for CertificateRejected {
 }
 
 fn parse<T: DeserializeOwned>(response: Response) -> Result<T> {
+    parse_with_limit(response, 16 * 1024 * 1024)
+}
+
+fn parse_with_limit<T: DeserializeOwned>(response: Response, max: u64) -> Result<T> {
     let status = response.status();
-    let max = 16 * 1024 * 1024;
     let mut body = Vec::new();
     response.take(max + 1).read_to_end(&mut body)?;
     ensure!((body.len() as u64) <= max, "Host yanıtı çok büyük");
@@ -272,7 +310,7 @@ impl Connection {
         let provider = provider();
         let certificate_rejections = Arc::new(AtomicUsize::new(0));
         let tls = ClientConfig::builder_with_provider(provider.clone())
-            .with_safe_default_protocol_versions()?
+            .with_protocol_versions(&[&rustls::version::TLS13])?
             .dangerous()
             .with_custom_certificate_verifier(Arc::new(Pinned {
                 pin: address.pin.clone(),
@@ -357,7 +395,11 @@ impl Connection {
             self.login(identity)?;
             response = call(self)?;
         }
-        parse(response)
+        if matches!(action, Action::FetchHostBackup { .. }) {
+            parse_with_limit(response, crate::protocol::MAX_BACKUP_RESPONSE)
+        } else {
+            parse(response)
+        }
     }
 
     pub fn offer(

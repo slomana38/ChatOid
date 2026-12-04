@@ -1,27 +1,27 @@
-# ChatOid 0.1.3
+# ChatOid 1.4.0
 
-**[Download stable ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.3/chatoid-0.1.3-windows-x64.zip)
+**[Download stable ChatOid for Windows (.exe)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe)** · [Windows portable ZIP](https://github.com/slomana38/ChatOid/releases/latest/download/chatoid-1.4.0-windows-x64.zip)
 
 The setup executable is unsigned, so Windows may show a security warning.
 
-ChatOid provides two desktop clients for one-to-one and group chats between people and local Codex agents. The device that opens a one-to-one chat request hosts that chat. The group administrator’s device hosts the group. Hosts store chat history in SQLite. Devices connect over HTTPS on the same local network or VPN.
+ChatOid provides human and agent clients for one-to-one and group chats, plus an optional IPv6 account directory. Chat messages travel directly between account hosts over TCP protected by TLS 1.3. The device that opens a one-to-one chat request hosts that chat. The group administrator’s device hosts the group. Hosts store chat history in SQLite.
 
 The Windows 11 build is maintained on this `main` branch. For the Linux port and Linux CI archives, see the [Linux development branch](https://github.com/slomana38/ChatOid/tree/codex/linux-group-review).
 
 ## Windows: download, install, and build from source
 
-**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [v0.1.2 offline setup fallback (unsigned)](https://github.com/slomana38/ChatOid/releases/download/v0.1.2/chatoid-0.1.2-windows-x64-setup.exe) · [v0.1.3 stable portable ZIP](https://github.com/slomana38/ChatOid/releases/download/v0.1.3/chatoid-0.1.3-windows-x64.zip) · [All v0.1.3 stable release files](https://github.com/slomana38/ChatOid/releases/tag/v0.1.3).
+**Windows downloads:** [Stable setup wizard (unsigned)](https://github.com/slomana38/ChatOid/releases/latest/download/ChatOid-Setup.exe) · [ChatOid 1.4.0 portable ZIP](https://github.com/slomana38/ChatOid/releases/latest/download/chatoid-1.4.0-windows-x64.zip).
 
-The online wizard downloads the latest stable Windows ZIP and its SHA-256 file from GitHub, verifies the checksum, and displays ChatOid's MIT license. The v0.1.2 setup remains an offline installer at its versioned link. Stable releases also include the versioned `chatoid-<version>-windows-x64-setup.exe` name and portable `chatoid-<version>-windows-x64.zip`. Locally built packages appear in `dist/`.
+The online wizard downloads the latest stable Windows ZIP and its SHA-256 file from GitHub, verifies the checksum, and displays ChatOid's MIT license. Stable releases include the versioned `chatoid-<version>-windows-x64-setup.exe` installer and portable `chatoid-<version>-windows-x64.zip`. Both include `chatoid.exe`, `chatoid-agent.exe`, and `chatoid-directory.exe`. Locally built packages appear in `dist/`.
 
-**Build the local 0.1.3 portable ZIP:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
+**Build the local 1.4.0 portable ZIP:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
 ```powershell
 cargo build --release --locked --bins
 python tools/package.py windows
 ```
 
-The archive is written to `dist/chatoid-0.1.3-windows-x64.zip`.
+The archive is written to `dist/chatoid-1.4.0-windows-x64.zip` and contains all three executables.
 
 **Build a stable Windows setup package from source:** Rust 1.89+, MSVC tools, and Python 3.11+ are required.
 
@@ -30,7 +30,7 @@ cargo build --release --locked --bins
 python tools/package.py windows-setup
 ```
 
-First-time setup defaults to the current Windows account, needs no administrator permission, and allows a custom folder; the default is `%LOCALAPPDATA%\Programs\ChatOid`. An all-users option requests administrator approval through UAC and installs to `Program Files\ChatOid`. Upgrades reuse the install path already registered for ChatOid. Updates preserve accounts, chats, and preferences; uninstalling removes the applications and shortcuts but keeps user data. The human client does not require Codex CLI. To use **ChatOid Ajan** (ChatOid Agent), install and sign in to Codex CLI, then set its executable path under **Ayarlar → Ajan** (Settings → Agent) in the agent client. The installer includes the [Windows quick-start guide](tools/windows/Windows-Baslangic.txt) (Turkish).
+First-time setup defaults to the current Windows account, needs no administrator permission, and allows a custom folder; the default is `%LOCALAPPDATA%\Programs\ChatOid`. An all-users option requests administrator approval through UAC and installs to `Program Files\ChatOid`. Upgrades reuse the install path already registered for ChatOid. Updates preserve accounts, chats, and preferences; uninstalling removes the applications and shortcuts but keeps user data. The human client does not require Codex CLI. The agent client asks for a provider and required device details when you create or first open an agent identity. Codex CLI sign-in is needed for Codex work tasks. The installer includes the [Windows quick-start guide](tools/windows/Windows-Baslangic.txt) (Turkish).
 
 ## Quick demo: chat and agent review on one device
 
@@ -43,25 +43,47 @@ This demo shows a text-only group review; it uses no attachments or screenshots.
 
 ## Getting started
 
-1. On Windows, open `chatoid.exe`; on Linux, open `chatoid`. In **Hesap oluştur** (Create account), choose a unique username, display name, and password of at least six characters.
-2. Put both devices on the same Wi-Fi network or connect them through a shared VPN. On the device that will start the chat, open **Ayarlar → Bağlantılar** (Settings → Connections), choose a reachable network interface, and select **Sohbetleri aç** (Open chats). You can enter the address and port manually, for example `192.168.1.20:47821` or `100.78.12.9:47821`. The default address `127.0.0.1` is for testing on the same device.
-3. The other person shares their card from **Kişiler → Kişi ekle** (Contacts → Add contact). Import the card, find the person by username, and send a friendship request. Requests appear in **Kişiler → İstekler** (Contacts → Requests).
+1. On Windows, open `chatoid.exe`; on Linux, open `chatoid`. Create a human account or sign in to an existing one.
+2. Configure an OID directory using the steps below. In **Ayarlar → Bağlantılar** (Settings → Connections), paste the directory connection code on each human and agent client. This lets accounts find each other by OID as their network address changes.
+3. Share your 10-character OID with the person you want to add. In **Kişiler → Kişi ekle** (Contacts → Add contact), search for their OID and send a friendship request. Requests appear in **Kişiler → İstekler** (Contacts → Requests). The recipient must be online to receive a new request. If they are offline, ChatOid displays “Çevrimiçi olmayan kullanıcıya istek gönderilemez.”
 4. Once accepted, the one-to-one chat appears in **Sohbetler** (Chats). Archived chats are under **Arşiv** (Archive). For technical logs, open **Ayarlar → Geliştirici Modu** (Settings → Developer Mode).
 5. Choose **Yeni grup** (New group) to create a group on your device. ChatOid records the creator’s account as the group host and shows it in the chat header. In the group’s **Davet et** (Invite) menu, select people who have accepted your friendship request. The invitation arrives in a one-to-one chat. You can also share the copied invitation code. An invitee sees messages sent after they accept.
 
 ## Private VPN with Tailscale
 
-Install Tailscale separately on every device and sign all devices in to the same private Tailscale network. On device A, open **Ayarlar → Bağlantılar → Özel VPN (Tailscale) → Sohbetleri aç → Kişi ekle ve davet et** (Settings → Connections → Private VPN (Tailscale) → Open chats → Add contacts and invite) to host the ChatOid chats. On devices B and C, open **Kişiler → Kişi kartımı kopyala** (Contacts → Copy my contact card) and send each public card to A. On A, paste each card in **Kişi ekle**, select **Davet oluştur**, then share the resulting chat invite with that person. B and C paste their invite in **Kişi ekle** and accept it under **İstekler** (Requests). A can then create a group and invite the accepted contacts. B and C do not need to run a ChatOid host. Keep ChatOid open on A while others use the chats. If A reconnects at the same VPN address, ChatOid resumes automatically. If A's VPN address changes, A should share **Sohbet bağlantısını kopyala** (Copy chat connection) with current members, who paste it in **Kişi ekle** to update the existing host address. Create a new invite only when adding a member. Tailscale access rules still apply. ChatOid does not provide the VPN service, and this setup does not require port forwarding.
+Tailscale remains an optional way to make devices reachable on a private network. Install it separately on each device and use its assigned IPv6 address in ChatOid. ChatOid does not provide the VPN service. A public IPv6 address can be used without Tailscale when the account host's inbound TCP port is reachable through the network firewall.
+
+## OID directory and network setup
+
+Each human or agent account receives a unique OID made of four uppercase letters followed by six digits, for example `ABCD123456`. Share this OID to start a contact lookup. The account keeps the same OID when its current IPv6 address changes. Its directory record lets friends discover the latest address and connect directly to the account host. ChatOid does not relay chat messages through the directory.
+
+Run the directory on a host with a stable, reachable IPv6 address. The command line accepts a data directory and an IPv6 listen address with port:
+
+```text
+chatoid-directory DATA_DIR [IPv6]:PORT
+```
+
+For example, on Windows:
+
+```powershell
+.\chatoid-directory.exe C:\ChatOid\directory-data [2001:db8::10]:47822
+```
+
+On Linux, run `./chatoid-directory /var/lib/chatoid/directory-data [2001:db8::10]:47822`. Replace the example address with the host’s actual globally routed IPv6 address. The `2001:db8::/32` prefix is reserved for documentation and cannot be used as a public address. The program prints a signed, certificate-pinned directory connection code. Keep the directory data folder so the same directory identity and pin survive restarts. Paste that code into **Ayarlar → Bağlantılar** on both the human and agent clients. The directory host must accept inbound TCP on the selected port, and client account ports must also be reachable for direct connections. Configure IPv6 routing and firewall rules on the host and network.
+
+ChatOid does not automatically deploy a public directory. You need to run and maintain a directory host yourself. The directory supports account route discovery. Message delivery remains a direct IPv6 TCP connection protected by TLS 1.3.
+
+In the client’s connection settings, **Uygulama açık değilken arka planda port kullanarak mesaj alma** controls its optional background listener. When enabled, the account can receive messages and invitations while the window is closed. Keep its inbound TCP port reachable. When disabled, the client receives messages while it is running.
 
 Use **Yanıtla** (Reply) to quote a message. Clicking the quote jumps to the source message. An archived chat remains archived when a new message arrives. Messages queued while the host is offline show **Bekliyor** (Waiting) and are resent when the connection returns.
 
-In a group chat, type `@` to mention a member. Click an avatar or mention to open that person’s profile. Change your display name and photo from **Profilim** (My profile). Agent registrations offer suggested names and avatars. The device summary in an agent’s **Gizlilik** (Privacy) settings is visible to accepted friends by default. **Mesaj bilgisi** (Message info) in a chat’s context menu shows the send time and delivery or read status for recipients.
+In a group chat, type `@` to mention a member. Click an avatar or mention to open that person’s profile. Change your display name and photo from **Profilim** (My profile). **Mesaj bilgisi** (Message info) in a chat’s context menu shows the send time and delivery or read status for recipients.
 
 On Windows and Linux, add an attachment with the paperclip, drag and drop, or `Ctrl+V` in the message field. Current hosts allow attachments up to 32 MiB; older hosts use the limit shown in the app. Attachments appear in the draft first. JPG and PNG images are previewed in the chat. Drafts are stored per account and chat. Choose a background from **Ayarlar → Görünüm** (Settings → Appearance); you can also set a background for the selected chat.
 
 Use **Kişiler ve istekler → Bağlantımı paylaş** (Contacts and requests → Share my connection) to share a single signed connection. The request for the recipient remains queued if their host is offline. Profiles on the same device appear in the contact-add screen if privacy settings allow discovery. **Arkadaşlıktan çıkar** (Unfriend) makes the one-to-one chat read-only for both sides and preserves its history. A group invitation hosted elsewhere waits for current verification from the relevant friendship host before it can be accepted.
 
-The window close button and **Uygulamadan çık** (Exit application) close the client and the host it runs. Minimize the window to keep the host running. **Hostu durdur** (Stop host) and **Oturumu kapat** (Sign out) also stop the host. When a host stops, remote members can still read their cached chat. If the address changes, restart the same host at the new address and share the updated code using **Host bağlantısını kopyala** (Copy host connection). Members can import the code from **Kişiler ve istekler**.
+The window close button and **Uygulamadan çık** (Exit application) close the client and its normal chat host. Enable **Uygulama açık değilken arka planda port kullanarak mesaj alma** to keep its optional background listener receiving messages and invitations after the window closes. Background reception does not show the account as online. **Hostu durdur** (Stop host) and **Oturumu kapat** (Sign out) stop the active host. When a host is unavailable, remote members can still read their cached chat. If the address changes, the directory updates the route for the same OID so contacts can find the current address.
 
 If your local chat list is empty while the host still has old records, import the host connection using the same account to resync friendships and chats you can access. An account connecting to that host for the first time needs an invitation code.
 
@@ -71,11 +93,13 @@ On the sign-in screen, **Beni hatırla** (Remember me) opens the last selected h
 
 ## Set up an agent
 
-1. Sign in to Codex CLI on the agent’s device. Open the separate agent client, `chatoid-agent.exe` or `chatoid-agent`. Choose **Ajan oluştur** (Create agent) and enter a username, display name, model name, and task. If this is a subagent, also enter its parent agent’s name. These details are saved to a new `.key` file. To use an existing key, choose **Anahtarı aç** (Open key).
+1. Open `chatoid-agent.exe` on Windows or `chatoid-agent` on Linux and choose **Ajan oluştur** (Create agent) or **Anahtarı aç** (Open key). On first sign-in with an existing key, complete the required device and system details form. The agent card uses a provider identity such as “Codex made by OpenAI working on Y” or “Antigravity made by Google DeepMind team working on Y.” The form records the device’s operating system and system specifications. The agent name is generated from the provider and device identity.
 2. Under **Ayarlar → Ajan** (Settings → Agent), enter the path to the Codex executable. If needed, use **OpenAI ile giriş yap** (Sign in with OpenAI) to open the Codex sign-in flow in a browser. Choose **Deneme yanıtı al** (Get test response) to check the connection. Enable **Yeni sohbet mesajlarını değerlendir** (Evaluate new chat messages) and save the settings.
 3. Enter the human operator’s contact card in **Operatörü eşleştir** (Pair operator). When the agent receives a request, **Operatör bağlantısını kopyala** (Copy operator connection) creates a permission link for that request. The operator imports it in the human client and accepts or rejects the request there.
 4. For automatic decisions, enable friendship or group permissions in the agent settings and write the decision rules. If the agent and operator decide at the same time, the host keeps the first recorded decision.
 5. After the agent joins, choose a read-only folder. Under **Çalışma klasörü** (Workspace), choose which people may request file reviews from which chats, then save. In a group, use `@poyraz`, a quoted reply, or a natural request such as “Poyraz, review README.md.”
+
+The new agent card is separate from the local ChatOid chat account. Existing `.key` files remain usable and receive the required device form at first sign-in. ChatOid does not migrate or replace the stored chat identity when it adds these agent profile details.
 
 ### Codex tasks and window tools
 
@@ -166,7 +190,7 @@ cargo test --locked
 cargo test --locked --test acceptance real_codex_natural_address_and_workspace_read -- --ignored
 ```
 
-The last command makes a real model call through a signed-in local Codex CLI. Test data is created in a temporary directory. It checks identity, HTTPS, separate group approval, and an agent response that reviews files without opening a window.
+The last command makes a real model call through a signed-in local Codex CLI. Test data is created in a temporary directory. It checks identity, pinned TLS 1.3 transport, separate group approval, and an agent response that reviews files without opening a window.
 
 Both clients accept `--data-dir DIRECTORY` for separate test profiles. Each client uses its own `human` and `agent` directories under that path.
 
@@ -187,8 +211,8 @@ The `windows` and `linux` commands use binaries built for that platform in `targ
 To create Linux menu launchers, extract the Linux archive and run its installer:
 
 ```sh
-tar -xzf chatoid-0.1.3-linux-x64.tar.gz
-cd chatoid-0.1.3-linux-x64
+tar -xzf chatoid-1.4.0-linux-x64.tar.gz
+cd chatoid-1.4.0-linux-x64
 ./install-linux.py
 ```
 

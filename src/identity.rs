@@ -9,9 +9,13 @@ use chacha20poly1305::{
 };
 use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
-use crate::local_file::{open_regular, read_bounded};
+use crate::{
+    local_file::{open_regular, read_bounded},
+    protocol::DeviceSummary,
+};
+use sha2::{Digest, Sha256};
 
 const MAX_IDENTITY_FILE_BYTES: usize = 8192;
 
@@ -52,6 +56,74 @@ pub struct AgentProfile {
     pub is_sub_agent: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub origin: Option<AgentOrigin>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AgentProvider {
+    #[default]
+    Codex,
+    Antigravity,
+    ClaudeCode,
+}
+
+impl AgentProvider {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::ClaudeCode => "Claude Code",
+        }
+    }
+
+    pub fn maker(self) -> &'static str {
+        match self {
+            Self::Codex => "OpenAI",
+            Self::Antigravity => "Google DeepMind ekibi",
+            Self::ClaudeCode => "Anthropic",
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AgentOrigin {
+    pub provider: AgentProvider,
+    pub machine: String,
+    pub device: DeviceSummary,
+}
+
+impl AgentOrigin {
+    pub fn name(&self) -> String {
+        format!(
+            "{} made by {} working on {}",
+            self.provider.name(),
+            self.provider.maker(),
+            self.machine
+        )
+    }
+
+    fn validate(&self) -> Result<()> {
+        for value in [
+            &self.machine,
+            &self.device.system,
+            &self.device.architecture,
+            &self.device.processor,
+            &self.device.memory,
+        ] {
+            ensure!(
+                !value.trim().is_empty()
+                    && value.trim() == value
+                    && value != "Belirtilmedi"
+                    && value.len() <= 120
+                    && !value.chars().any(char::is_control),
+                "Cihaz adı, işletim sistemi, mimari, işlemci ve bellek bilgileri gerekli"
+            );
+        }
+        ensure!(!self.machine.contains('@'), "Cihaz adı @ içeremez");
+        Ok(())
+    }
 }
 
 impl AgentProfile {
@@ -71,12 +143,15 @@ impl AgentProfile {
                     .any(|c| c.is_control() && c != '\n' && c != '\t'),
             "Görev 1–800 karakter olmalı"
         );
+        if let Some(origin) = &self.origin {
+            origin.validate()?;
+        }
         match (&self.parent_agent, self.is_sub_agent) {
             (Some(parent), true) => ensure!(
                 !parent.trim().is_empty()
-                    && parent.chars().count() <= 80
+                    && parent.chars().count() <= 192
                     && !parent.chars().any(char::is_control),
-                "Üst ajan adı 1–80 karakter olmalı"
+                "Üst ajan adı 1–192 karakter olmalı"
             ),
             (None, false) => {}
             _ => anyhow::bail!("Alt ajan için üst ajan adı gerekli"),
@@ -136,7 +211,34 @@ pub fn verify<T: Serialize>(key: &str, domain: &str, signed: &Signed<T>) -> Resu
 impl Profile {
     fn validate(&self) -> Result<()> {
         validate_handle(&self.handle)?;
-        validate_name(&self.name)
+        validate_profile_name(self.role, &self.name)
+    }
+
+    pub fn oid(&self) -> String {
+        // The public key comes from a randomly generated seed. Deriving the OID
+        // keeps existing identities stable across imports and devices.
+        let hash = Sha256::digest([b"chatoid/oid/1\0".as_slice(), self.key.as_bytes()].concat());
+        let letters = u32::from_be_bytes(hash[..4].try_into().unwrap()) % 26_u32.pow(4);
+        let digits = u32::from_be_bytes(hash[4..8].try_into().unwrap()) % 1_000_000;
+        let prefix: String = (0..4)
+            .rev()
+            .map(|index| char::from(b'A' + ((letters / 26_u32.pow(index)) % 26) as u8))
+            .collect();
+        format!("{prefix}{digits:06}")
+    }
+
+    pub fn oid_port(&self) -> u16 {
+        let hash =
+            Sha256::digest([b"chatoid/oid-port/1\0".as_slice(), self.key.as_bytes()].concat());
+        20_000 + u16::from_be_bytes([hash[0], hash[1]]) % 28_000
+    }
+
+    pub fn address_label(&self) -> String {
+        if self.role == Role::Agent {
+            self.oid()
+        } else {
+            format!("@{}", self.handle)
+        }
     }
 }
 
@@ -166,6 +268,19 @@ pub(crate) fn validate_name(name: &str) -> Result<()> {
             && name.chars().count() <= 48
             && !name.chars().any(char::is_control),
         "{NAME_RULE}"
+    );
+    Ok(())
+}
+
+pub(crate) fn validate_profile_name(role: Role, name: &str) -> Result<()> {
+    if role == Role::Human {
+        return validate_name(name);
+    }
+    ensure!(
+        !name.trim().is_empty()
+            && name.chars().count() <= 192
+            && !name.chars().any(char::is_control),
+        "Geçersiz ajan kimliği"
     );
     Ok(())
 }
@@ -248,8 +363,79 @@ impl Identity {
         Ok(identity)
     }
 
+    pub fn enroll_agent(profile: AgentProfile) -> Result<Self> {
+        let origin = profile
+            .origin
+            .as_ref()
+            .context("Ajan cihaz bilgileri gerekli")?;
+        let name = origin.name();
+        let handle = format!(
+            "ajan_{}",
+            encode(random::<8>()?)
+                .to_ascii_lowercase()
+                .replace('-', "_")
+        );
+        Self::generate_agent(&handle, &name, profile)
+    }
+
+    pub fn bind_agent(&self, profile: AgentProfile, path: &Path) -> Result<Self> {
+        ensure!(self.card.data.role == Role::Agent, "Ajan hesabı gerekli");
+        profile.validate()?;
+        let mut identity = self.clone();
+        profile
+            .origin
+            .as_ref()
+            .context("Ajan cihaz bilgileri gerekli")?;
+        identity.agent_profile = Some(self.sign("agent-profile", profile)?);
+        let parent = path
+            .parent()
+            .filter(|path| !path.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let mut replacement = tempfile::NamedTempFile::new_in(parent)?;
+        replacement.write_all(&identity.key_file(None)?)?;
+        replacement.as_file().sync_all()?;
+        replacement.persist(path).map_err(|error| error.error)?;
+        Ok(identity)
+    }
+
+    pub fn display_name(&self) -> String {
+        self.agent_profile()
+            .and_then(|profile| profile.origin.as_ref())
+            .map_or_else(|| self.card.data.name.clone(), AgentOrigin::name)
+    }
+
     pub fn agent_profile(&self) -> Option<&AgentProfile> {
         self.agent_profile.as_ref().map(|profile| &profile.data)
+    }
+
+    pub(crate) fn background_credentials(&self) -> Result<Zeroizing<Vec<u8>>> {
+        self.encode_key_file(encode(self.key.to_bytes()), None)
+    }
+
+    pub(crate) fn from_background_credentials(role: Role, bytes: &[u8]) -> Result<Self> {
+        let record: KeyFile = serde_json::from_slice(bytes)?;
+        let secret = Zeroizing::new(record.secret);
+        ensure!(
+            record.protection.is_none() && record.card.data.role == role,
+            "Geçersiz arka plan oturumu"
+        );
+        record.card.check()?;
+        let seed = Zeroizing::new(decode(&secret)?);
+        let key = SigningKey::from_bytes(&seed);
+        ensure!(
+            encode(key.verifying_key().as_bytes()) == record.card.data.key,
+            "Kimlik anahtarı uyuşmuyor"
+        );
+        if let Some(profile) = &record.agent_profile {
+            ensure!(role == Role::Agent, "Ajan hesabı gerekli");
+            profile.data.validate()?;
+            verify(&record.card.data.key, "agent-profile", profile)?;
+        }
+        Ok(Self {
+            key,
+            card: record.card,
+            agent_profile: record.agent_profile,
+        })
     }
 
     pub(crate) fn session_secret(&self) -> Result<Zeroizing<[u8; 32]>> {
@@ -290,6 +476,10 @@ impl Identity {
     }
 
     pub fn save(&self, path: &Path, password: Option<&str>) -> Result<()> {
+        write_new(path, &self.key_file(password)?)
+    }
+
+    fn key_file(&self, password: Option<&str>) -> Result<Zeroizing<Vec<u8>>> {
         ensure!(
             password.is_some() == (self.card.data.role == Role::Human),
             "Yanlış hesap türü"
@@ -321,18 +511,27 @@ impl Identity {
             }
             None => (encode(seed.as_slice()), None),
         };
-        let record = KeyFile {
+        self.encode_key_file(secret, protection)
+    }
+
+    fn encode_key_file(
+        &self,
+        secret: String,
+        protection: Option<Protection>,
+    ) -> Result<Zeroizing<Vec<u8>>> {
+        let mut record = KeyFile {
             card: self.card.clone(),
             secret,
             protection,
             agent_profile: self.agent_profile.clone(),
         };
         let bytes = if record.agent_profile.is_some() {
-            serde_json::to_vec_pretty(&record)?
+            serde_json::to_vec_pretty(&record)
         } else {
-            serde_json::to_vec(&record)?
+            serde_json::to_vec(&record)
         };
-        write_new(path, &Zeroizing::new(bytes))
+        record.secret.zeroize();
+        Ok(Zeroizing::new(bytes?))
     }
 
     pub fn load(path: &Path, role: Role, password: Option<&str>) -> Result<Self> {
@@ -421,6 +620,7 @@ mod tests {
             duty: "Windows kurulumunu doğrula".into(),
             is_sub_agent: true,
             parent_agent: None,
+            origin: None,
         };
         assert!(Identity::generate_agent("poyraz", "Poyraz", profile.clone()).is_err());
         profile.parent_agent = Some("Kıvılcım".into());

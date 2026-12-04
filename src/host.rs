@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::{
     collections::{BTreeMap, HashMap},
     path::Path,
@@ -34,6 +35,9 @@ CREATE TABLE IF NOT EXISTS profiles (id TEXT PRIMARY KEY, card TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS rooms (
   id TEXT PRIMARY KEY, name TEXT NOT NULL, owner TEXT NOT NULL, is_group INTEGER NOT NULL,
   closed INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS room_backups (
+  room TEXT PRIMARY KEY REFERENCES rooms(id), actor TEXT NOT NULL REFERENCES profiles(id),
+  address TEXT, saved_revision TEXT);
 CREATE TABLE IF NOT EXISTS members (
   room TEXT NOT NULL REFERENCES rooms(id), actor TEXT NOT NULL REFERENCES profiles(id),
   after_seq INTEGER NOT NULL, through_seq INTEGER);
@@ -61,6 +65,10 @@ CREATE TABLE IF NOT EXISTS friendship_checks (
   request TEXT PRIMARY KEY REFERENCES requests(id), proof TEXT NOT NULL, authority TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS introductions (
   id TEXT PRIMARY KEY, sender TEXT NOT NULL, expires INTEGER NOT NULL, ticket TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS oid_directory (
+    oid TEXT PRIMARY KEY, actor TEXT UNIQUE NOT NULL, pin TEXT UNIQUE NOT NULL,
+    expires INTEGER NOT NULL, entry TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS public_profiles (
   actor TEXT PRIMARY KEY REFERENCES profiles(id), publication TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS binary_files (
@@ -108,6 +116,8 @@ pub struct Host {
     auth: Mutex<Auth>,
     owner: String,
     pin: String,
+    pub(crate) directory_mode: bool,
+    pub(crate) foreground: Arc<AtomicBool>,
 }
 
 pub fn digest(bytes: impl AsRef<[u8]>) -> String {
@@ -143,6 +153,8 @@ impl Host {
             auth: Mutex::new(Auth::default()),
             owner: owner.data.key.clone(),
             pin: pin.into(),
+            directory_mode: false,
+            foreground: Arc::new(AtomicBool::new(true)),
         })
     }
 
@@ -203,11 +215,77 @@ impl Host {
     }
 
     fn apply(&self, actor: &Card, action: Action) -> Result<Value> {
+        let directory_action = matches!(
+            action,
+            Action::PublishOid { .. } | Action::ResolveOid { .. } | Action::ResolvePeerHost { .. }
+        );
+        ensure!(
+            directory_action == self.directory_mode,
+            "Bu işlem bu bağlantıda kullanılmaz"
+        );
         self.check_group_relationship(actor, &action)?;
         let mut connection = self.db.lock().expect("database lock");
         let db = connection.transaction()?;
         let id = &actor.data.key;
         let value = match action {
+            Action::PublishOid { entry } => {
+                let route = &entry.route;
+                ContactRoute::validate(route)?;
+                let oid = actor.data.oid();
+                ensure!(
+                    route.data.card == *actor
+                        && route.data.host.socket.is_ipv6()
+                        && route.data.expires <= now() + ROUTE_LEASE + 5,
+                    "OID kaydı geçersiz"
+                );
+                let saved: Option<(String, String)> = db
+                    .query_row(
+                        "SELECT actor,pin FROM oid_directory WHERE oid=?1",
+                        [&oid],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .optional()?;
+                ensure!(
+                    saved.is_none_or(|(owner, pin)| owner == *id && pin == route.data.host.pin),
+                    "Bu OID veya host kimliği başka bir hesaba ait"
+                );
+                db.execute(
+                    "INSERT INTO oid_directory VALUES(?1,?2,?3,?4,?5)
+                     ON CONFLICT(oid) DO UPDATE SET expires=excluded.expires, entry=excluded.entry",
+                    params![
+                        oid,
+                        id,
+                        route.data.host.pin,
+                        route.data.expires,
+                        serde_json::to_string(&entry)?
+                    ],
+                )?;
+                Value::Null
+            }
+            Action::ResolveOid { oid } => {
+                ensure!(valid_oid(&oid), "OID dört büyük harf ve altı rakam içerir");
+                directory_lookup(
+                    &db,
+                    "SELECT entry FROM oid_directory WHERE oid=?1 AND expires>?2",
+                    &oid,
+                )?
+            }
+            Action::ResolvePeerHost { pin } => {
+                decode::<32>(&pin)?;
+                directory_lookup(
+                    &db,
+                    "SELECT entry FROM oid_directory WHERE pin=?1 AND expires>?2",
+                    &pin,
+                )?
+            }
+            Action::CancelIntroduction { id: request } => {
+                db.execute(
+                    "DELETE FROM requests WHERE id=?1 AND sender=?2 AND room IS NULL AND result IS NULL AND redeemed=0",
+                    params![request.to_string(), id],
+                )?;
+                Value::Null
+            }
+            Action::PeerOnline => Value::Bool(self.foreground.load(Ordering::Acquire)),
             Action::PublishTaskActivity { activity } => {
                 ensure!(actor.data.role == Role::Agent, "Ajan hesabı gerekli");
                 publish_task_activity(&db, id, activity)?;
@@ -420,9 +498,71 @@ impl Host {
                     "Arkadaşlığı yalnızca katılımcılar sonlandırabilir"
                 );
                 db.execute("UPDATE rooms SET closed=1 WHERE id=?1", [room.to_string()])?;
+                db.execute("DELETE FROM room_backups WHERE room=?1", [room.to_string()])?;
+                Value::Null
+            }
+            Action::RequestHostBackup { room, peer } => {
+                let (owner, group, closed) = room_settings(&db, room)?;
+                ensure!(
+                    !group
+                        && !closed
+                        && id == &owner
+                        && id == &self.owner
+                        && peer != *id
+                        && active_member(&db, room, id)?
+                        && active_member(&db, room, &peer)?,
+                    "Yedek atamasını yalnızca bu bire bir sohbetin ana hostu yapabilir"
+                );
+                db.execute(
+                    "INSERT INTO room_backups(room,actor) VALUES(?1,?2) ON CONFLICT(room) DO NOTHING",
+                    params![room.to_string(), peer],
+                )?;
+                Value::Null
+            }
+            Action::AcceptHostBackup { room, address } => {
+                let (_, group, closed) = room_settings(&db, room)?;
+                address.check()?;
+                ensure!(
+                    !group && !closed && address.pin != self.pin && active_member(&db, room, id)?,
+                    "Yedek için ayrı bir host gerekli"
+                );
+                ensure!(
+                    db.execute(
+                        "UPDATE room_backups SET address=?1,saved_revision=NULL WHERE room=?2 AND actor=?3",
+                        params![serde_json::to_string(&address)?, room.to_string(), id],
+                    )? == 1,
+                    "Bekleyen yedek isteği bulunamadı"
+                );
+                Value::Null
+            }
+            Action::RemoveHostBackup { room } => {
+                let (owner, group, closed) = room_settings(&db, room)?;
+                ensure!(
+                    !group && !closed && active_member(&db, room, id)?,
+                    "Sohbet üyeliği gerekli"
+                );
+                db.execute(
+                    "DELETE FROM room_backups WHERE room=?1 AND (actor=?2 OR ?2=?3)",
+                    params![room.to_string(), id, owner],
+                )?;
+                Value::Null
+            }
+            Action::FetchHostBackup { room } => {
+                require_backup(&db, room, id)?;
+                serde_json::to_value(backup_snapshot(&db, room, id)?)?
+            }
+            Action::ConfirmHostBackup { room, revision } => {
+                require_backup(&db, room, id)?;
+                if backup_revision(&db, room)? == revision {
+                    db.execute(
+                        "UPDATE room_backups SET saved_revision=?1 WHERE room=?2",
+                        params![serde_json::to_string(&revision)?, room.to_string()],
+                    )?;
+                }
                 Value::Null
             }
             Action::DeliverIntroduction { route, ticket } => {
+                ensure!(self.foreground.load(Ordering::Acquire), "{OFFLINE_REQUEST}");
                 ContactRoute::validate(&route)?;
                 ensure!(
                     route.data.card.data.key == self.owner
@@ -452,7 +592,7 @@ impl Host {
                     params![
                         ticket.id.to_string(),
                         id,
-                        route.data.expires.min(now() + INVITE_LIFETIME),
+                        now() + INVITE_LIFETIME,
                         serde_json::to_string(&ticket)?,
                     ],
                 )?;
@@ -460,7 +600,10 @@ impl Host {
             }
             Action::PublishProfile { publication } => {
                 verify(id, "shared-profile", &publication.profile)?;
-                crate::identity::validate_name(&publication.profile.data.display_name)?;
+                crate::identity::validate_profile_name(
+                    actor.data.role,
+                    &publication.profile.data.display_name,
+                )?;
                 if let Some(profile) = &publication.profile.data.agent {
                     ensure!(actor.data.role == Role::Agent, "Ajan hesabı gerekli");
                     profile.validate()?;
@@ -937,7 +1080,44 @@ impl Host {
                 .map(|(room, seq)| Ok((Uuid::parse_str(&room)?, seq)))
                 .collect::<Result<BTreeMap<_, _>>>()?
         };
+        let room_backups = {
+            let mut statement = db.prepare(
+                "SELECT b.room,b.actor,b.address,b.saved_revision FROM room_backups b JOIN rooms r ON r.id=b.room
+                 WHERE r.closed=0 AND EXISTS (SELECT 1 FROM members m
+                 WHERE m.room=b.room AND m.actor=?1 AND m.through_seq IS NULL)",
+            )?;
+            statement
+                .query_map([actor], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                    ))
+                })?
+                .map(|record| {
+                    let (room, actor, address, saved) = record?;
+                    let room = Uuid::parse_str(&room)?;
+                    let address = address
+                        .map(|value| serde_json::from_str(&value))
+                        .transpose()?;
+                    let saved_revision = saved
+                        .map(|value| serde_json::from_str(&value))
+                        .transpose()?;
+                    Ok((
+                        room,
+                        RoomBackup {
+                            actor,
+                            address,
+                            revision: backup_revision(db, room)?,
+                            saved_revision,
+                        },
+                    ))
+                })
+                .collect::<Result<BTreeMap<_, _>>>()?
+        };
         Ok(json!(Sync {
+            room_backups,
             cleared_chats,
             cursor,
             rooms,
@@ -955,6 +1135,85 @@ impl Host {
             task_activity,
         }))
     }
+}
+
+fn directory_lookup(db: &Connection, sql: &str, value: &str) -> Result<Value> {
+    let record: Option<String> = db
+        .query_row(sql, params![value, now()], |row| row.get(0))
+        .optional()?;
+    record.map_or(Ok(Value::Null), |raw| Ok(serde_json::from_str(&raw)?))
+}
+
+fn require_backup(db: &Connection, room: Uuid, viewer: &str) -> Result<()> {
+    let (_, group, closed) = room_settings(db, room)?;
+    ensure!(
+        !group && !closed && active_member(db, room, viewer)?
+            && db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM room_backups WHERE room=?1 AND actor=?2 AND address IS NOT NULL)",
+                params![room.to_string(), viewer], |row| row.get::<_, bool>(0),
+            )?,
+        "Bu sohbet için etkin yedeklik gerekli"
+    );
+    Ok(())
+}
+
+fn backup_revision(db: &Connection, room: Uuid) -> Result<[i64; 3]> {
+    Ok(db.query_row(
+        "SELECT COALESCE(MAX(seq),0),COALESCE(SUM(withdrawn),0),
+         COALESCE((SELECT seq FROM cleared_chats WHERE room=?1),0)
+         FROM messages WHERE room=?1",
+        [room.to_string()],
+        |row| Ok([row.get(0)?, row.get(1)?, row.get(2)?]),
+    )?)
+}
+
+fn backup_snapshot(db: &Connection, id: Uuid, viewer: &str) -> Result<RoomBackupSnapshot> {
+    let revision = backup_revision(db, id)?;
+    let room_id = id.to_string();
+    let cutoff = revision[2];
+    let (rows, bytes): (i64, i64) = db.query_row(
+        "SELECT COUNT(*),COALESCE(SUM(length(m.payload)+COALESCE(length(a.data),0)+COALESCE(length(b.data),0)),0)
+         FROM messages m LEFT JOIN attachments a ON a.seq=m.seq AND m.withdrawn=0
+         LEFT JOIN binary_files b ON b.seq=a.seq WHERE m.room=?1 AND m.seq>?2",
+        params![room_id, cutoff],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    ensure!(
+        rows <= 20_000 && bytes <= 64 * 1024 * 1024,
+        "Sohbet tek yedek paketine sığmıyor"
+    );
+    let ids = message_ids(
+        db,
+        "SELECT seq FROM messages WHERE room=?1 AND seq>?2 ORDER BY seq",
+        params![room_id, cutoff],
+    )?;
+    let mut files = Vec::new();
+    let mut messages = Vec::with_capacity(ids.len());
+    let mut read_file = db.prepare(
+        "SELECT a.name,a.data,b.data FROM attachments a LEFT JOIN binary_files b ON b.seq=a.seq WHERE a.seq=?1",
+    )?;
+    for seq in ids {
+        let mut item = message(db, viewer, seq)?;
+        item.reply = item.reply.filter(|reply| reply.id > cutoff);
+        item.root = item.root.filter(|root| *root > cutoff);
+        if !item.withdrawn && item.attachment.is_some() {
+            let (name, inline, binary): (String, String, Option<Vec<u8>>) =
+                read_file.query_row([seq], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
+            files.push(RoomBackupFile {
+                seq,
+                name,
+                inline,
+                binary: binary.map(encode),
+            });
+        }
+        messages.push(item);
+    }
+    Ok(RoomBackupSnapshot {
+        room: room(db, viewer, id)?,
+        revision,
+        messages,
+        files,
+    })
 }
 
 fn ensure_message_columns(db: &Connection) -> Result<()> {
@@ -1162,13 +1421,29 @@ fn room(db: &Connection, viewer: &str, id: Uuid) -> Result<Room> {
             |r| r.get(0),
         )?
     } else {
-        members
+        let peer = members
             .iter()
             .find(|card| card.data.key != viewer)
-            .context("Sohbet katılımcısı bulunamadı")?
-            .data
-            .name
-            .clone()
+            .context("Sohbet katılımcısı bulunamadı")?;
+        let publication: Option<String> = if peer.data.role == Role::Agent {
+            db.query_row(
+                "SELECT publication FROM public_profiles WHERE actor=?1",
+                [&peer.data.key],
+                |row| row.get(0),
+            )
+            .optional()?
+        } else {
+            None
+        };
+        match publication {
+            Some(raw) => {
+                serde_json::from_str::<ProfilePublication>(&raw)?
+                    .profile
+                    .data
+                    .display_name
+            }
+            None => peer.data.name.clone(),
+        }
     };
     if !active {
         members.clear();

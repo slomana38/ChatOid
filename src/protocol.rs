@@ -14,10 +14,27 @@ use crate::identity::{AgentProfile, Card, Identity, Role, Signed, decode, encode
 
 pub const VERSION: u8 = 1;
 pub const PAGE: usize = 200;
+pub const ROUTE_LEASE: i64 = 90;
+pub const OFFLINE_REQUEST: &str = "Çevrimiçi olmayan kullanıcıya istek gönderilemez";
+
+pub fn valid_oid(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    bytes.len() == 10
+        && bytes[..4].iter().all(u8::is_ascii_uppercase)
+        && bytes[4..].iter().all(u8::is_ascii_digit)
+}
+
+pub fn global_ipv6(ip: std::net::Ipv6Addr) -> bool {
+    // Globally routed unicast, excluding the documentation blocks.
+    ip.segments()[0] & 0xe000 == 0x2000
+        && !ip.segments().starts_with(&[0x2001, 0x0db8])
+        && ip.segments()[0] != 0x3fff
+}
 pub const INVITE_LIFETIME: i64 = 7 * 24 * 3600;
 pub const MAX_TEXT: usize = 4000;
 pub const MAX_ATTACHMENT: usize = 1024 * 1024;
 pub const MAX_BINARY_ATTACHMENT: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_BACKUP_RESPONSE: u64 = 96 * 1024 * 1024;
 pub const FILE_CHUNK: usize = 512 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,7 +239,7 @@ impl HostAddress {
     pub fn check(&self) -> Result<()> {
         ensure!(
             self.socket.port() != 0 && allowed_ip(self.socket.ip()),
-            "Host adresi yerel ağ veya VPN üzerinde olmalı"
+            "Geçerli bir IPv6, yerel ağ veya VPN host adresi gerekli"
         );
         decode::<32>(&self.pin)?;
         Ok(())
@@ -237,7 +254,7 @@ pub fn allowed_ip(ip: std::net::IpAddr) -> bool {
                 octets[0] == 100 && (64..=127).contains(&octets[1])
             }
         }
-        std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local(),
+        std::net::IpAddr::V6(ip) => ip.is_loopback() || ip.is_unique_local() || global_ipv6(ip),
     }
 }
 
@@ -421,6 +438,12 @@ impl ContactRoute {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DirectoryEntry {
+    pub route: Signed<ContactRoute>,
+    pub online: bool,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Status {
@@ -516,7 +539,34 @@ pub enum MessageMode {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RoomBackup {
+    pub actor: String,
+    pub address: Option<HostAddress>,
+    pub revision: [i64; 3],
+    #[serde(default)]
+    pub saved_revision: Option<[i64; 3]>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RoomBackupSnapshot {
+    pub room: Room,
+    pub revision: [i64; 3],
+    pub messages: Vec<Message>,
+    pub files: Vec<RoomBackupFile>,
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct RoomBackupFile {
+    pub seq: i64,
+    pub name: String,
+    pub inline: String,
+    pub binary: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Sync {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub room_backups: BTreeMap<Uuid, RoomBackup>,
     #[serde(default)]
     pub cleared_chats: BTreeMap<Uuid, i64>,
     pub cursor: i64,
@@ -579,6 +629,19 @@ pub struct TaskActivity {
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum Action {
+    PublishOid {
+        entry: Box<DirectoryEntry>,
+    },
+    ResolveOid {
+        oid: String,
+    },
+    ResolvePeerHost {
+        pin: String,
+    },
+    PeerOnline,
+    CancelIntroduction {
+        id: Uuid,
+    },
     PublishTaskActivity {
         activity: TaskActivity,
     },
@@ -655,6 +718,24 @@ pub enum Action {
     },
     EndFriendship {
         room: Uuid,
+    },
+    RequestHostBackup {
+        room: Uuid,
+        peer: String,
+    },
+    AcceptHostBackup {
+        room: Uuid,
+        address: HostAddress,
+    },
+    RemoveHostBackup {
+        room: Uuid,
+    },
+    FetchHostBackup {
+        room: Uuid,
+    },
+    ConfirmHostBackup {
+        room: Uuid,
+        revision: [i64; 3],
     },
     DeliverIntroduction {
         route: Box<Signed<ContactRoute>>,

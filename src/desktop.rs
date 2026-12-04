@@ -25,12 +25,14 @@ mod visual;
 use preferences::{Background, DraftState, Preferences};
 use visual::{INK, MUTED, Outline};
 
+const HOST_MANAGEMENT_BLUE: Color32 = Color32::from_rgb(80, 150, 232);
+
 use crate::{
     agent::{FilePermit, Provider, Settings, TaskAccess},
     host::{mention_ranges, mentions},
     identity::{
-        AgentProfile, Card, HANDLE_RULE, Identity, NAME_RULE, PASSWORD_MIN, Role, pack,
-        password_rule, validate_handle, validate_name, validate_password,
+        AgentOrigin, AgentProfile, AgentProvider, Card, HANDLE_RULE, Identity, NAME_RULE,
+        PASSWORD_MIN, Role, pack, password_rule, validate_handle, validate_name, validate_password,
     },
     protocol::{
         AvatarPhoto, Grant, Message, MessageMode, Receipt, Request, Room, Status, allowed_ip,
@@ -47,11 +49,14 @@ pub fn run(role: Role) -> Result<()> {
     let mut args = std::env::args_os().skip(1);
     let mut data = None;
     let mut agent_key = None;
+    let mut background = false;
     while let Some(flag) = args.next() {
         if flag == "--data-dir" {
             data = Some(PathBuf::from(
                 args.next().context("--data-dir için bir klasör gerekli")?,
             ));
+        } else if flag == "--background-receive" {
+            background = true;
         } else if flag == "--agent-key" && role == Role::Agent {
             agent_key = Some(PathBuf::from(
                 args.next().context("--agent-key için bir dosya gerekli")?,
@@ -67,6 +72,26 @@ pub fn run(role: Role) -> Result<()> {
             .data_local_dir()
             .to_owned(),
     };
+    if background {
+        use std::io::Read;
+        let mut credentials = zeroize::Zeroizing::new(Vec::new());
+        std::io::stdin().take(8_193).read_to_end(&mut credentials)?;
+        anyhow::ensure!(
+            credentials.len() <= 8_192,
+            "Arka plan oturum bilgisi çok uzun"
+        );
+        let identity = Identity::from_background_credentials(role, &credentials)?;
+        let profile = if role == Role::Agent {
+            "agent"
+        } else {
+            "human"
+        };
+        return Session::run_background(
+            data.join(profile).join("profiles"),
+            identity,
+            local_invitations(),
+        );
+    }
     let title = if role == Role::Human {
         "ChatOid"
     } else {
@@ -89,9 +114,7 @@ pub fn run(role: Role) -> Result<()> {
             visual::install_auth_font(&cc.egui_ctx);
             let mut app = App::new(role, data);
             if let Some(path) = agent_key {
-                match Identity::load(&path, Role::Agent, None)
-                    .and_then(|identity| app.open_identity(identity))
-                {
+                match app.open_agent_key(path) {
                     Ok(()) => {}
                     Err(error) => app.notice = format!("Ajan anahtarı açılamadı. {error:#}"),
                 }
@@ -190,8 +213,6 @@ struct McpForm {
 
 #[derive(Default)]
 struct ChildAgentForm {
-    handle: String,
-    name: String,
     profile: AgentProfile,
 }
 
@@ -218,6 +239,7 @@ struct App {
     paste_pressed: bool,
     agent_path: String,
     agent_profile: AgentProfile,
+    agent_upgrade: Option<(Identity, PathBuf)>,
     child_agent: ChildAgentForm,
     bind: String,
     interfaces: Vec<(String, std::net::IpAddr)>,
@@ -225,6 +247,9 @@ struct App {
     vpn_selected: bool,
     vpn_address: Option<std::net::IpAddr>,
     import: String,
+    directory_code: String,
+    contact_oid: String,
+    watched_peer: Option<String>,
     search: String,
     chat_search: String,
     chat_filter: ChatFilter,
@@ -251,7 +276,6 @@ struct App {
     diagnostics_preview: bool,
     diagnostics_search: String,
     wallpaper_for_room: bool,
-    name_suggestion: usize,
     signup_avatar: Option<PathBuf>,
     signup_palette: Option<usize>,
     profile_edit: String,
@@ -262,6 +286,7 @@ struct App {
     peer_host_target: Option<String>,
     peer_host_input: String,
     pending_removal: Option<Selection>,
+    pending_host_backup_removal: Option<Selection>,
     pending_clear: Option<(Selection, String)>,
     device_preview: Option<crate::protocol::DeviceSummary>,
     attachment: Option<PathBuf>,
@@ -281,6 +306,8 @@ struct App {
     settings_dirty: bool,
     mcp_form: McpForm,
     notice: String,
+    notice_until: Option<std::time::Instant>,
+    shown_notice: String,
 }
 
 impl App {
@@ -311,6 +338,7 @@ impl App {
                 model: "Codex".into(),
                 ..Default::default()
             },
+            agent_upgrade: None,
             child_agent: ChildAgentForm::default(),
             bind: if role == Role::Human {
                 "127.0.0.1:47821"
@@ -323,6 +351,9 @@ impl App {
             vpn_selected: false,
             vpn_address: None,
             import: String::new(),
+            directory_code: String::new(),
+            contact_oid: String::new(),
+            watched_peer: None,
             search: String::new(),
             chat_search: String::new(),
             chat_filter: ChatFilter::default(),
@@ -349,7 +380,6 @@ impl App {
             diagnostics_preview: false,
             diagnostics_search: String::new(),
             wallpaper_for_room: false,
-            name_suggestion: 0,
             signup_avatar: None,
             signup_palette: None,
             profile_edit: String::new(),
@@ -360,6 +390,7 @@ impl App {
             peer_host_target: None,
             peer_host_input: String::new(),
             pending_removal: None,
+            pending_host_backup_removal: None,
             pending_clear: None,
             device_preview: None,
             attachment: None,
@@ -379,6 +410,8 @@ impl App {
             settings_dirty: false,
             mcp_form: McpForm::default(),
             notice: String::new(),
+            notice_until: None,
+            shown_notice: String::new(),
         }
     }
 
@@ -431,53 +464,82 @@ impl App {
     }
 
     fn sign_in(&mut self) -> Result<()> {
-        let imported =
-            self.role == Role::Agent && !self.signing_up && !self.agent_path.trim().is_empty();
-        let path = if imported {
-            PathBuf::from(self.agent_path.trim())
-        } else {
-            self.identity_path()?
-        };
-        let password = (self.role == Role::Human).then_some(self.password.as_str());
-        let identity = if self.signing_up {
-            let identity = if self.role == Role::Agent {
-                Identity::generate_agent(&self.handle, &self.name, self.agent_profile.clone())?
-            } else {
-                Identity::generate(self.role, &self.handle, &self.name)?
-            };
-            identity.save(&path, password)?;
-            identity
-        } else {
-            Identity::load(&path, self.role, password).map_err(|error| {
-                if self.role == Role::Human {
-                    anyhow::anyhow!("Kullanıcı adı veya parola yanlış.")
-                } else {
-                    error
-                }
-            })?
-        };
-        self.open_identity(identity)?;
-        if self.signing_up && self.role == Role::Agent {
+        if self.role == Role::Agent {
+            if let Some((identity, path)) = &self.agent_upgrade {
+                let upgraded = identity.bind_agent(self.agent_profile.clone(), path)?;
+                self.open_identity(upgraded)?;
+                self.agent_upgrade = None;
+                self.notice.clear();
+                return Ok(());
+            }
+            if !self.signing_up {
+                return self.open_agent_key(PathBuf::from(self.agent_path.trim()));
+            }
+            let identity = Identity::enroll_agent(self.agent_profile.clone())?;
+            let path = self
+                .profile_root()
+                .join("accounts")
+                .join(format!("{}.key", identity.card.data.handle));
+            identity.save(&path, None)?;
+            self.open_identity(identity)?;
             if let Some(path) = self.signup_avatar.take() {
                 self.command(Command::SetAvatar(Some(path)));
             } else if let Some(index) = self.signup_palette {
                 self.command(Command::SetBuiltInAvatar(index));
             }
-        }
-        self.notice.clear();
-        if self.role == Role::Human {
-            let root = self.profile_root();
-            let result = if self.remember_me {
-                remember::save(&root, self.identity.as_ref().expect("signed in"))
-            } else {
-                remember::forget(&root)
-            };
-            if let Err(error) = result {
-                self.notice = format!("Oturum tercihi kaydedilemedi. {error:#}");
-            }
-        } else if self.signing_up {
             self.notice = format!("Ajan anahtarı oluşturuldu · {}", path.display());
+            return Ok(());
         }
+        let path = self.identity_path()?;
+        let password = Some(self.password.as_str());
+        let identity = if self.signing_up {
+            let identity = Identity::generate(self.role, &self.handle, &self.name)?;
+            identity.save(&path, password)?;
+            identity
+        } else {
+            Identity::load(&path, self.role, password)
+                .map_err(|_| anyhow::anyhow!("Kullanıcı adı veya parola yanlış."))?
+        };
+        self.open_identity(identity)?;
+        self.notice.clear();
+        let root = self.profile_root();
+        let result = if self.remember_me {
+            remember::save(&root, self.identity.as_ref().expect("signed in"))
+        } else {
+            remember::forget(&root)
+        };
+        if let Err(error) = result {
+            self.notice = format!("Oturum tercihi kaydedilemedi. {error:#}");
+        }
+        Ok(())
+    }
+
+    fn open_agent_key(&mut self, path: PathBuf) -> Result<()> {
+        let identity = Identity::load(&path, Role::Agent, None)?;
+        let machine = machine_name();
+        let saved = identity
+            .agent_profile()
+            .and_then(|profile| profile.origin.as_ref());
+        if saved.is_some_and(|origin| machine.is_empty() || origin.machine == machine) {
+            return self.open_identity(identity);
+        }
+        let mut profile = identity.agent_profile().cloned().unwrap_or_default();
+        let provider = saved.map(|origin| origin.provider).unwrap_or_else(|| {
+            if profile.model.to_lowercase().contains("antigravity")
+                || identity.card.data.handle.contains("antigravity")
+            {
+                AgentProvider::Antigravity
+            } else {
+                AgentProvider::Codex
+            }
+        });
+        if profile.model.is_empty() {
+            profile.model = provider.name().into();
+        }
+        profile.origin = Some(default_origin(provider));
+        self.agent_profile = profile;
+        self.agent_upgrade = Some((identity, path));
+        self.notice.clear();
         Ok(())
     }
 
@@ -486,17 +548,18 @@ impl App {
         self.viewer.close();
         self.viewer_source = None;
         image_viewer::reset_cache_scope();
+        let profiles = self.profile_root().join("profiles");
+        Session::stop_background(&profiles.join(identity.id()))?;
         self.session = Some(Session::new(
-            self.profile_root().join("profiles"),
+            profiles,
             identity.clone(),
-            ProjectDirs::from("org", "ChatOid", "ChatOid")
-                .map(|dirs| dirs.data_local_dir().join("local-invitations")),
+            local_invitations(),
         )?);
         self.identity = Some(identity);
         self.profile_edit = self
             .identity
             .as_ref()
-            .map(|identity| identity.card.data.name.clone())
+            .map(Identity::display_name)
             .unwrap_or_default();
         if let Some(root) = self.preferences_root() {
             match Preferences::load(&root) {
@@ -508,6 +571,64 @@ impl App {
             }
         }
         let _ = self.refresh_interfaces();
+        Ok(())
+    }
+
+    fn launch_background(&mut self) -> Result<()> {
+        use std::{
+            io::Write,
+            process::{Command as Process, Stdio},
+        };
+        let Some(identity) = &self.identity else {
+            return Ok(());
+        };
+        if !self
+            .view
+            .as_ref()
+            .is_some_and(|view| view.local.background_receive)
+        {
+            return Ok(());
+        }
+        let current = std::env::current_exe()?;
+        let native_stem = if self.role == Role::Agent {
+            "chatoid-agent"
+        } else {
+            "chatoid"
+        };
+        let executable = if current.file_stem().is_some_and(|name| name == native_stem) {
+            current
+        } else if self.role == Role::Agent {
+            current.with_file_name(format!("chatoid-agent{}", std::env::consts::EXE_SUFFIX))
+        } else {
+            current.with_file_name(format!("chatoid{}", std::env::consts::EXE_SUFFIX))
+        };
+        let credentials = identity.background_credentials()?;
+        let mut process = Process::new(executable);
+        process
+            .arg("--background-receive")
+            .arg("--data-dir")
+            .arg(&self.data)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            process.creation_flags(0x08000000);
+        }
+        let mut child = process.spawn()?;
+        if let Err(error) = child
+            .stdin
+            .take()
+            .context("Arka plan oturumu açılamadı")?
+            .write_all(&credentials)
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(error.into());
+        }
+        self.command(Command::EndForeground);
+        self.session.take();
         Ok(())
     }
 
@@ -625,6 +746,7 @@ impl App {
             }
             if let Some(message) = &view.notice {
                 self.notice = message.clone();
+                self.notice_until = None;
             }
             if let Some(code) = &view.copy {
                 ctx.copy_text(code.clone());
@@ -744,13 +866,21 @@ impl App {
                             });
                         } else {
                             ui.with_layout(Layout::top_down(Align::Center), |ui| {
-                                ui.add_space(((size.y - 468.) * 0.30).max(14.));
+                                let agent_profile = self.role == Role::Agent
+                                    && (self.signing_up || self.agent_upgrade.is_some());
+                                ui.add_space(if agent_profile {
+                                    8.
+                                } else {
+                                    ((size.y - 468.) * 0.30).max(14.)
+                                });
                                 ui.horizontal(|ui| {
-                                    for (role, label) in [
-                                        (Role::Human, "İnsan hesabı"),
-                                        (Role::Agent, "Ajan hesabı"),
+                                    for (role, icon, label) in [
+                                        (Role::Human, Outline::People, "İnsan hesabı"),
+                                        (Role::Agent, Outline::Agent, "Ajan hesabı"),
                                     ] {
-                                        if ui.selectable_label(self.role == role, label).clicked() {
+                                        if visual::work_tab(ui, icon, label, self.role == role)
+                                            .clicked()
+                                        {
                                             self.choose_auth_role(ctx, role);
                                         }
                                     }
@@ -765,35 +895,47 @@ impl App {
     fn auth_form(&mut self, ui: &mut Ui) {
         let colors = visual::palette(self.role);
         let human = self.role == Role::Human;
-        let (title, hint, action, switch_text, switch_action) = match (human, self.signing_up) {
-            (true, false) => (
-                "Giriş yap",
-                "ChatOid hesabınla sohbetlerine dön.",
-                "Giriş yap",
-                "ChatOid’de yeni misin?",
-                "Hesap oluştur",
-            ),
-            (true, true) => (
-                "Hesap oluştur",
-                "Hesabın bu cihazda saklanır.",
-                "Hesap oluştur",
-                "Zaten hesabın var mı?",
-                "Giriş yap",
-            ),
-            (false, false) => (
-                "Ajan anahtarını aç",
-                "Bu cihazdaki bir ajanı aç veya .key dosyasının yolunu gir.",
-                "Anahtarı aç",
-                "Yeni bir ajan mı kuruyorsun?",
-                "Ajan oluştur",
-            ),
-            (false, true) => (
-                "Ajan oluştur",
-                "Kimlik ve model bilgileri .key dosyasına kaydedilir.",
-                ".key dosyasını oluştur",
-                "Ajan anahtarın var mı?",
-                "Anahtarı aç",
-            ),
+        let upgrading = self.agent_upgrade.is_some();
+        let profile_form = !human && (self.signing_up || upgrading);
+        let (title, hint, action, switch_text, switch_action) = if upgrading {
+            (
+                "Ajan profilini tamamla",
+                "Bu cihazın bilgilerini doğrula.",
+                "Profili kaydet",
+                "",
+                "Vazgeç",
+            )
+        } else {
+            match (human, self.signing_up) {
+                (true, false) => (
+                    "Giriş yap",
+                    "ChatOid hesabınla sohbetlerine dön.",
+                    "Giriş yap",
+                    "ChatOid’de yeni misin?",
+                    "Hesap oluştur",
+                ),
+                (true, true) => (
+                    "Hesap oluştur",
+                    "Hesabın bu cihazda saklanır.",
+                    "Hesap oluştur",
+                    "Zaten hesabın var mı?",
+                    "Giriş yap",
+                ),
+                (false, false) => (
+                    "Ajan anahtarını aç",
+                    "Bu cihazdaki bir ajanı aç veya .key dosyasının yolunu gir.",
+                    "Anahtarı aç",
+                    "Yeni bir ajan mı kuruyorsun?",
+                    "Ajan oluştur",
+                ),
+                (false, true) => (
+                    "Ajan oluştur",
+                    "Kimlik ve model bilgileri .key dosyasına kaydedilir.",
+                    ".key dosyasını oluştur",
+                    "Ajan anahtarın var mı?",
+                    "Anahtarı aç",
+                ),
+            }
         };
         let width = ui.available_width().min(if human { 336. } else { 442. });
         ui.allocate_ui_with_layout(egui::vec2(width, 0.), Layout::top_down(Align::Min), |ui| {
@@ -804,17 +946,13 @@ impl App {
             ui.add_space(if human { 18. } else { 10. });
             ui.heading(RichText::new(title).size(31.).strong().color(INK));
             ui.label(RichText::new(hint).color(MUTED));
-            if !human && self.signing_up {
+            if profile_form {
                 ui.weak("* Zorunlu alan");
             }
             ui.add_space(if human { 14. } else { 5. });
             let mut fields = Vec::new();
-            if human || self.signing_up {
-                let handle = if human {
-                    auth_input(ui, "Kullanıcı adı", "ör. deniz", &mut self.handle)
-                } else {
-                    required_agent_input(ui, "Kullanıcı adı", "ör. atlas", &mut self.handle)
-                };
+            if human {
+                let handle = auth_input(ui, "Kullanıcı adı", "ör. deniz", &mut self.handle);
                 if self.auth_focus {
                     handle.request_focus();
                     self.auth_focus = false;
@@ -823,12 +961,8 @@ impl App {
                 fields.push(handle);
             }
             let mut valid_name = true;
-            if self.signing_up {
-                let name_field = if human {
-                    auth_input(ui, "Görünen ad", "ör. Deniz", &mut self.name)
-                } else {
-                    required_agent_input(ui, "Görünen ad", "ör. Atlas", &mut self.name)
-                };
+            if human && self.signing_up {
+                let name_field = auth_input(ui, "Görünen ad", "ör. Deniz", &mut self.name);
                 valid_name = validate_name(self.name.trim()).is_ok();
                 visual::field_rules(
                     ui,
@@ -898,7 +1032,7 @@ impl App {
                             },
                         );
                 });
-            } else if self.signing_up {
+            } else if profile_form {
                 self.agent_profile_fields(ui, &mut fields);
             } else {
                 ui.strong("Bu cihazdaki ajanlar");
@@ -915,14 +1049,14 @@ impl App {
                             .map(|identity| (path, identity))
                     })
                     .collect::<Vec<_>>();
-                saved.sort_by(|a, b| a.1.card.data.name.cmp(&b.1.card.data.name));
+                saved.sort_by(|a, b| a.1.display_name().cmp(&b.1.display_name()));
                 for (path, identity) in saved {
-                    if ui
-                        .button(format!(
-                            "{} · Aç",
-                            identity.card.data.name
-                        ))
-                        .clicked()
+                    if visual::action_button(
+                        ui,
+                        Outline::Agent,
+                        &format!("{} · Aç", identity.display_name()),
+                    )
+                    .clicked()
                     {
                         self.agent_path = path.to_string_lossy().into_owned();
                         self.handle = identity.card.data.handle.clone();
@@ -930,7 +1064,7 @@ impl App {
                         return;
                     }
                 }
-                if ui.button("Anahtar dosyasıyla aç…").clicked()
+                if visual::action_button(ui, Outline::Folder, "Anahtar dosyasıyla aç…").clicked()
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter("ChatOid ajan anahtarı", &["key"])
                         .pick_file()
@@ -947,28 +1081,14 @@ impl App {
                 self.notice.clear();
             }
             ui.add_space(6.);
-            if !self.notice.is_empty() {
-                Frame::new()
-                    .fill(colors.raised)
-                    .stroke(egui::Stroke::new(1_f32, colors.border))
-                    .corner_radius(8.)
-                    .inner_margin(9)
-                    .show(ui, |ui| {
-                        ui.label(&self.notice);
-                    });
-            }
             let valid_handle = self.identity_path().is_ok();
-            let valid_profile = human || !self.signing_up || self.agent_profile.validate().is_ok();
-            let ready = valid_profile
-                && (valid_handle
-                    || (!human && !self.signing_up && !self.agent_path.trim().is_empty()))
-                && (!human
-                    || if self.signing_up {
-                        valid_password
-                    } else {
-                        !self.password.is_empty()
-                    })
-                && valid_name;
+            let ready = if human {
+                valid_handle && valid_name && if self.signing_up { valid_password } else { !self.password.is_empty() }
+            } else if profile_form {
+                self.agent_profile.origin.is_some() && self.agent_profile.validate().is_ok()
+            } else {
+                !self.agent_path.trim().is_empty()
+            };
             let enter_field = ui
                 .input(|input| input.key_pressed(egui::Key::Enter))
                 .then(|| fields.iter().position(egui::Response::lost_focus))
@@ -1001,12 +1121,21 @@ impl App {
             ui.horizontal_wrapped(|ui| {
                 ui.label(RichText::new(switch_text).color(MUTED));
                 if ui.link(switch_action).clicked() {
-                    self.signing_up = !self.signing_up;
+                    if upgrading {
+                        self.agent_upgrade = None;
+                        self.agent_profile = AgentProfile::default();
+                        self.agent_path.clear();
+                    } else {
+                        self.signing_up = !self.signing_up;
+                    }
                     self.notice.clear();
                     self.show_password = false;
                     self.auth_focus = true;
                 }
             });
+            if !human && self.signing_up && !upgrading {
+                self.agent_avatar_fields(ui);
+            }
         });
     }
 
@@ -1019,70 +1148,12 @@ impl App {
     }
 
     fn agent_profile_fields(&mut self, ui: &mut Ui, fields: &mut Vec<egui::Response>) {
-        const NAMES: [(&str, &str); 32] = [
-            ("Poyraz", "poyraz"),
-            ("Ada", "ada"),
-            ("Aras", "aras"),
-            ("Atlas", "atlas"),
-            ("Bora", "bora"),
-            ("Bulut", "bulut"),
-            ("Ceren", "ceren"),
-            ("Çağıl", "cagil"),
-            ("Defne", "defne"),
-            ("Deniz", "deniz"),
-            ("Duru", "duru"),
-            ("Doruk", "doruk"),
-            ("Ekin", "ekin"),
-            ("Ege", "ege"),
-            ("Ela", "ela"),
-            ("Gökçe", "gokce"),
-            ("Ilgın", "ilgin"),
-            ("Işık", "isik"),
-            ("İdil", "idil"),
-            ("İrem", "irem"),
-            ("Kaya", "kaya"),
-            ("Kuzey", "kuzey"),
-            ("Lale", "lale"),
-            ("Meriç", "meric"),
-            ("Nehir", "nehir"),
-            ("Okyanus", "okyanus"),
-            ("Rüzgâr", "ruzgar"),
-            ("Sarp", "sarp"),
-            ("Selin", "selin"),
-            ("Toprak", "toprak"),
-            ("Yağmur", "yagmur"),
-            ("Yıldız", "yildiz"),
-        ];
-        fields.push(required_agent_input(
-            ui,
-            "Ajan ne yapacak?",
-            "ör. Windows kurulumunu doğrula",
-            &mut self.agent_profile.duty,
-        ));
-        fields.push(required_agent_input(
-            ui,
-            "Model adı",
-            "ör. Codex, Claude Sonnet veya Gemini",
-            &mut self.agent_profile.model,
-        ));
+        fields.extend(agent_origin_fields(ui, &mut self.agent_profile));
+    }
+
+    fn agent_avatar_fields(&mut self, ui: &mut Ui) {
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .button("Yeniden öner")
-                .on_hover_text("Hazır ajan adlarından birini seç")
-                .clicked()
-            {
-                let (name, handle) = NAMES[self.name_suggestion % NAMES.len()];
-                self.name_suggestion += 1;
-                self.name = name.into();
-                self.handle = handle.into();
-                let accounts = self.profile_root().join("accounts");
-                let mut suffix = 2;
-                while accounts.join(format!("{}.key", self.handle)).exists() {
-                    self.handle = format!("{handle}_{suffix}");
-                    suffix += 1;
-                }
-            }
-            ui.menu_button("Hazır avatar", |ui| {
+            ui.menu_button("✦ Hazır avatar", |ui| {
                 for row in 0..3 {
                     ui.horizontal(|ui| {
                         for index in row * 4..row * 4 + 4 {
@@ -1098,7 +1169,7 @@ impl App {
                 }
             });
             #[cfg(any(windows, target_os = "linux"))]
-            if ui.button("Fotoğraf seç").clicked()
+            if visual::action_button(ui, Outline::Plus, "Fotoğraf seç").clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JPEG / PNG", &["jpg", "jpeg", "png"])
                     .pick_file()
@@ -1199,12 +1270,16 @@ impl App {
                     }
                 });
                 ui.with_layout(Layout::bottom_up(Align::Center), |ui| {
-                    let name = self
-                        .view
-                        .as_ref()
-                        .and_then(|view| view.local.display_name.as_deref())
-                        .unwrap_or(&self.identity.as_ref().expect("signed in").card.data.name);
-                    let account_label = format!("Hesabım · {}", short(name, 24));
+                    let identity = self.identity.as_ref().expect("signed in");
+                    let name = if self.role == Role::Agent {
+                        identity.display_name()
+                    } else {
+                        self.view
+                            .as_ref()
+                            .and_then(|view| view.local.display_name.clone())
+                            .unwrap_or_else(|| identity.display_name())
+                    };
+                    let account_label = format!("Hesabım · {}", short(&name, 24));
                     let card = self.identity.as_ref().expect("signed in").card.clone();
                     let photo = self
                         .view
@@ -1215,21 +1290,23 @@ impl App {
                             data: data.clone(),
                         });
                     visual::account_avatar_menu(ui, &account_label, &card, photo.as_ref(), |ui| {
-                        if ui.button("Profilim").clicked() {
+                        if visual::menu_item(ui, Outline::People, "Profilim").clicked() {
                             self.page = Page::Profile;
                             ui.close();
                         }
-                        if ui.button("Ayarlar").clicked() {
+                        if visual::menu_item(ui, Outline::Settings, "Ayarlar").clicked() {
                             self.page = Page::Settings;
                             ui.close();
                         }
-                        if ui.button("Bu cihazdaki sohbetler").clicked() {
+                        if visual::menu_item(ui, Outline::Host, "Bu cihazdaki sohbetler").clicked()
+                        {
                             self.page = Page::Host;
                             ui.close();
                         }
+                        ui.separator();
                         let hosts_chats =
                             self.view.as_ref().is_some_and(|view| view.host.is_some());
-                        if visual::work_tab(ui, Outline::Lock, "Oturumu kapat", false).clicked() {
+                        if visual::menu_item(ui, Outline::Lock, "Oturumu kapat").clicked() {
                             if hosts_chats {
                                 self.confirm_sign_out = Some(false);
                             } else if let Err(error) = self.sign_out() {
@@ -1237,7 +1314,8 @@ impl App {
                             }
                             ui.close();
                         }
-                        if ui.button("Uygulamadan çık").clicked() {
+                        if visual::menu_item_danger(ui, Outline::Cross, "Uygulamadan çık").clicked()
+                        {
                             if hosts_chats {
                                 self.confirm_sign_out = Some(true);
                             } else {
@@ -1259,8 +1337,27 @@ impl App {
                     }
                 });
             });
+    }
+
+    fn show_notice(&mut self, ctx: &UiContext) {
         if !self.notice.is_empty() {
-            egui::TopBottomPanel::bottom("status")
+            let now = std::time::Instant::now();
+            if self.shown_notice != self.notice {
+                self.shown_notice.clone_from(&self.notice);
+                self.notice_until = None;
+            }
+            let until = *self
+                .notice_until
+                .get_or_insert(now + Duration::from_secs(3));
+            if now >= until {
+                self.notice.clear();
+                self.shown_notice.clear();
+                self.notice_until = None;
+                return;
+            }
+            ctx.request_repaint_after(until - now);
+            let colors = visual::palette(self.role);
+            egui::TopBottomPanel::top("status")
                 .frame(Frame::new().fill(colors.raised).inner_margin(5))
                 .show(ctx, |ui| {
                     ui.horizontal(|ui| {
@@ -1274,6 +1371,9 @@ impl App {
                         ui.label(&self.notice);
                     });
                 });
+        } else {
+            self.notice_until = None;
+            self.shown_notice.clear();
         }
     }
 
@@ -1282,6 +1382,22 @@ impl App {
     }
 
     fn choose(&mut self, selection: Selection) {
+        let peer = self
+            .view
+            .as_ref()
+            .and_then(|view| view.local.hosts.get(&selection.host))
+            .and_then(|link| {
+                link.rooms
+                    .iter()
+                    .find(|room| room.id == selection.room && !room.group)
+            })
+            .and_then(|room| room.members.iter().find(|card| card.data.key != self.id()))
+            .map(|card| card.data.key.clone());
+        if self.watched_peer != peer {
+            self.watched_peer = peer.clone();
+            self.command(Command::WatchPeer(peer));
+        }
+
         if self.selected.as_ref() != Some(&selection) {
             self.save_preferences();
             self.chat_profile = None;
@@ -1423,20 +1539,21 @@ impl App {
             "Görünüm ve paylaşım tercihleri",
         );
         ui.horizontal_wrapped(|ui| {
-            for (tab, label) in [
-                (SettingsTab::Appearance, "Görünüm"),
-                (SettingsTab::Connections, "Bağlantılar"),
-                (SettingsTab::Privacy, "Gizlilik"),
-                (SettingsTab::Agent, "Ajan"),
-                (SettingsTab::Developer, "Geliştirici Modu"),
+            for (tab, icon, label) in [
+                (SettingsTab::Appearance, Outline::Sparkle, "Görünüm"),
+                (SettingsTab::Connections, Outline::Host, "Bağlantılar"),
+                (SettingsTab::Privacy, Outline::Shield, "Gizlilik"),
+                (SettingsTab::Agent, Outline::Agent, "Ajan"),
+                (
+                    SettingsTab::Developer,
+                    Outline::Terminal,
+                    "Geliştirici Modu",
+                ),
             ] {
                 if tab == SettingsTab::Agent && self.role != Role::Agent {
                     continue;
                 }
-                if ui
-                    .selectable_label(self.settings_tab == tab, label)
-                    .clicked()
-                {
+                if visual::work_tab(ui, icon, label, self.settings_tab == tab).clicked() {
                     self.settings_tab = tab;
                 }
             }
@@ -1448,12 +1565,13 @@ impl App {
             SettingsTab::Agent => self.agent_settings(ui),
             SettingsTab::Developer => self.developer_settings(ui),
             SettingsTab::Privacy => {
-                if ui
-                    .checkbox(
-                        &mut self.preferences.local_discovery,
-                        "Bu bilgisayardaki diğer ChatOid hesapları beni bulabilsin",
-                    )
-                    .changed()
+                if visual::toggle_card(
+                    ui,
+                    Outline::Search,
+                    &mut self.preferences.local_discovery,
+                    "Bu bilgisayardaki diğer ChatOid hesapları beni bulabilsin",
+                )
+                .changed()
                 {
                     self.command(Command::SetDiscovery(self.preferences.local_discovery));
                 }
@@ -1463,12 +1581,13 @@ impl App {
                         .as_ref()
                         .and_then(|view| view.local.share_device)
                         .unwrap_or(true);
-                    if ui
-                        .checkbox(
-                            &mut enabled,
-                            "Cihaz özetini kabul edilmiş arkadaşlarla paylaş",
-                        )
-                        .changed()
+                    if visual::toggle_card(
+                        ui,
+                        Outline::Host,
+                        &mut enabled,
+                        "Cihaz özetini kabul edilmiş arkadaşlarla paylaş",
+                    )
+                    .changed()
                     {
                         self.command(Command::SetDeviceSharing(enabled));
                     }
@@ -1487,9 +1606,15 @@ impl App {
     }
 
     fn developer_settings(&mut self, ui: &mut Ui) {
-        ui.heading("Geliştirici Modu");
+        visual::label_icon(
+            ui,
+            Outline::Terminal,
+            RichText::new("Geliştirici Modu").heading(),
+        );
         ui.label("Bağlantı, mesaj ve görev ayrıntılarını uygulamada göster.");
-        ui.checkbox(
+        visual::toggle_card(
+            ui,
+            Outline::Bolt,
             &mut self.preferences.developer_mode,
             "Geliştirici Modu’nu aç",
         );
@@ -1498,7 +1623,7 @@ impl App {
             return;
         }
         ui.separator();
-        ui.heading("Tanılama");
+        visual::label_icon(ui, Outline::Search, RichText::new("Tanılama").heading());
         ui.label(format!("ChatOid {}", display_version()));
         if let Some(root) = self.preferences_root() {
             ui.weak(format!("Veri klasörü · {}", root.display()));
@@ -1529,11 +1654,19 @@ impl App {
         }
         let mut opened_preview = false;
         ui.horizontal_wrapped(|ui| {
-            if self.diagnostics_host.is_some() && ui.button("Tüm bağlantıları göster").clicked()
+            if self.diagnostics_host.is_some()
+                && visual::action_button(ui, Outline::Host, "Tüm bağlantıları göster").clicked()
             {
                 self.diagnostics_host = None;
             }
-            if ui.button("Kopyalama önizlemesi").clicked() {
+            if visual::work_tab(
+                ui,
+                Outline::Eye,
+                "Kopyalama önizlemesi",
+                self.diagnostics_preview,
+            )
+            .clicked()
+            {
                 self.diagnostics_preview = !self.diagnostics_preview;
                 opened_preview = self.diagnostics_preview;
             }
@@ -1652,7 +1785,9 @@ impl App {
                         if !error.is_empty() {
                             ui.monospace(error);
                         }
-                        if ui.button("Görev listesinde aç").clicked() {
+                        if visual::action_button(ui, Outline::Agent, "Görev listesinde aç")
+                            .clicked()
+                        {
                             open_task = Some((job.id, tasks_tab_for(&job.status)));
                         }
                     });
@@ -1665,7 +1800,7 @@ impl App {
                 self.tasks_tab_manual = true;
                 self.page = Page::Agent;
             }
-            if ui.button("Görev ayrıntılarını aç").clicked() {
+            if visual::action_button(ui, Outline::Agent, "Görev ayrıntılarını aç").clicked() {
                 self.focused_task = None;
                 self.tasks_tab_manual = false;
                 self.page = Page::Agent;
@@ -1679,7 +1814,7 @@ impl App {
             }
             ui.label("Bu özet adresleri, bağlantı zamanlarını ve kuyruk durumunu içerir.");
             ui.label(RichText::new(&report).monospace());
-            if ui.button("Tanılama bilgilerini kopyala").clicked() {
+            if visual::action_button(ui, Outline::Copy, "Tanılama bilgilerini kopyala").clicked() {
                 ui.ctx().copy_text(report);
             }
         }
@@ -1695,7 +1830,12 @@ impl App {
 
     fn wallpaper_settings(&mut self, ui: &mut Ui) {
         if self.selected.is_some() {
-            ui.checkbox(&mut self.wallpaper_for_room, "Yalnızca seçili sohbet");
+            visual::toggle_card(
+                ui,
+                Outline::Chat,
+                &mut self.wallpaper_for_room,
+                "Yalnızca seçili sohbet",
+            );
         }
         let key = self
             .selected
@@ -1703,7 +1843,11 @@ impl App {
             .filter(|_| self.wallpaper_for_room)
             .map(Self::draft_key);
         visual::sheet(ui, |ui| {
-            ui.heading("Sohbet arka planı");
+            visual::label_icon(
+                ui,
+                Outline::Sparkle,
+                RichText::new("Sohbet arka planı").heading(),
+            );
             self.edit_wallpaper(ui, key);
         });
     }
@@ -1719,10 +1863,34 @@ impl App {
             .unwrap_or(previous);
         let before = wallpaper.clone();
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(&mut wallpaper.background, Background::Orbit, "Yörünge");
-            ui.selectable_value(&mut wallpaper.background, Background::Plain, "Düz renk");
+            if visual::work_tab(
+                ui,
+                Outline::Sparkle,
+                "Yörünge",
+                wallpaper.background == Background::Orbit,
+            )
+            .clicked()
+            {
+                wallpaper.background = Background::Orbit;
+            }
+            if visual::work_tab(
+                ui,
+                Outline::Edit,
+                "Düz renk",
+                wallpaper.background == Background::Plain,
+            )
+            .clicked()
+            {
+                wallpaper.background = Background::Plain;
+            }
             #[cfg(any(windows, target_os = "linux"))]
-            if ui.button("Fotoğraf seç").clicked()
+            if visual::work_tab(
+                ui,
+                Outline::Plus,
+                "Fotoğraf seç",
+                wallpaper.background == Background::Photo,
+            )
+            .clicked()
                 && let Some(root) = &root
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("JPEG / PNG", &["jpg", "jpeg", "png"])
@@ -1741,7 +1909,7 @@ impl App {
             ui.color_edit_button_srgb(&mut wallpaper.color);
         }
         ui.add(egui::Slider::new(&mut wallpaper.dim, 0..=85).text("Karartma"));
-        let reset = ui.button("Varsayılana dön").clicked();
+        let reset = visual::action_button(ui, Outline::Refresh, "Varsayılana dön").clicked();
         let (rect, _) = ui.allocate_exact_size(
             egui::vec2(ui.available_width().min(570.), 140.),
             egui::Sense::hover(),
@@ -1768,36 +1936,32 @@ impl App {
         if self.profile_contents(ui, &identity.card, true) {
             self.toggle_profile_pane(ui.ctx(), ProfilePane::Photo, None);
         }
-        let name = self
-            .view
-            .as_ref()
-            .and_then(|view| view.local.display_name.clone())
-            .unwrap_or_else(|| identity.card.data.name.clone());
         ui.add_space(10.);
         visual::profile_section(ui, Outline::People, "Kimlik", |ui| {
-            let edit = visual::profile_action(
-                ui,
-                Outline::Edit,
-                "Görünen adı düzenle",
-                &name,
-                self.profile_pane == Some(ProfilePane::Name),
-            );
-            if edit.clicked() {
-                self.profile_edit.clone_from(&name);
-                self.toggle_profile_pane(ui.ctx(), ProfilePane::Name, Some(edit.id));
+            if identity.card.data.role == Role::Human {
+                let name = self
+                    .view
+                    .as_ref()
+                    .and_then(|view| view.local.display_name.clone())
+                    .unwrap_or_else(|| identity.display_name());
+                let edit = visual::profile_action(
+                    ui,
+                    Outline::Edit,
+                    "Görünen adı düzenle",
+                    &name,
+                    self.profile_pane == Some(ProfilePane::Name),
+                );
+                if edit.clicked() {
+                    self.profile_edit.clone_from(&name);
+                    self.toggle_profile_pane(ui.ctx(), ProfilePane::Name, Some(edit.id));
+                }
             }
-            if visual::profile_action(
-                ui,
-                Outline::Copy,
-                "Kullanıcı adımı kopyala",
-                &format!("@{}", identity.card.data.handle),
-                false,
-            )
-            .clicked()
+            let oid = identity.card.data.oid();
+            if visual::profile_action(ui, Outline::Copy, "OID numaramı kopyala", &oid, false)
+                .clicked()
             {
-                ui.ctx()
-                    .copy_text(format!("@{}", identity.card.data.handle));
-                self.notice = "Kullanıcı adı kopyalandı.".into();
+                ui.ctx().copy_text(oid);
+                self.notice = "OID kopyalandı.".into();
             }
         });
         ui.add_space(10.);
@@ -1888,7 +2052,7 @@ impl App {
                     .view
                     .as_ref()
                     .and_then(|view| view.local.display_name.clone())
-                    .unwrap_or_else(|| identity.card.data.name.clone());
+                    .unwrap_or_else(|| identity.display_name());
                 self.edit_profile_name(ui, &name);
             }
             ProfilePane::Photo => {
@@ -2095,6 +2259,17 @@ impl App {
             });
         }
         ui.add_space(8.);
+        if let Some((host, online)) = self.chat_host_status(selection) {
+            visual::profile_section(ui, Outline::Host, "Sohbetin hostları", |ui| {
+                visual::status(ui, &host, online);
+                ui.weak(if online {
+                    "Çevrimiçi"
+                } else {
+                    "Çevrimdışı"
+                });
+            });
+            ui.add_space(8.);
+        }
         visual::profile_section(ui, Outline::Settings, "Sohbet ayarları", |ui| {
             for (section, icon, title, detail) in [
                 (
@@ -2125,9 +2300,13 @@ impl App {
             }
             let key = Self::draft_key(selection);
             let mut muted = self.preferences.muted_chats.contains(&key);
-            if ui
-                .checkbox(&mut muted, "Okunmamış rozetlerini sessize al")
-                .changed()
+            if visual::toggle_card(
+                ui,
+                Outline::Bell,
+                &mut muted,
+                "Okunmamış rozetlerini sessize al",
+            )
+            .changed()
             {
                 if muted {
                     self.preferences.muted_chats.insert(key);
@@ -2138,23 +2317,32 @@ impl App {
         });
         ui.add_space(8.);
         visual::profile_section(ui, Outline::Archive, "Sohbeti yönet", |ui| {
-            if ui
-                .button(if archived {
+            if visual::action_button(
+                ui,
+                Outline::Archive,
+                if archived {
                     "Arşivden çıkar"
                 } else {
                     "Arşivle"
-                })
-                .clicked()
+                },
+            )
+            .clicked()
             {
                 self.command(Command::Archive(selection.clone(), !archived));
             }
             if ui
-                .add_enabled(has_history, egui::Button::new("Sohbeti temizle"))
+                .add_enabled_ui(has_history, |ui| {
+                    visual::action_button(ui, Outline::Trash, "Sohbeti temizle")
+                })
+                .inner
                 .clicked()
             {
                 self.pending_clear = Some((selection.clone(), room.name.clone()));
             }
-            if !room.group && !room.closed && ui.button("Arkadaşlıktan çıkar").clicked() {
+            if !room.group
+                && !room.closed
+                && visual::danger_button(ui, Outline::Cross, "Arkadaşlıktan çıkar").clicked()
+            {
                 self.pending_removal = Some(selection.clone());
             }
         });
@@ -2211,12 +2399,23 @@ impl App {
         let own = card.data.key == self.id();
         let local = self.view.as_ref().map(|view| &view.local);
         let remote = local.and_then(|local| local.profiles.get(&card.data.key));
+        let agent = card.data.role == Role::Agent;
+        let own_agent_name = (own && agent)
+            .then(|| self.identity.as_ref().map(Identity::display_name))
+            .flatten();
         let name = if own {
-            local.and_then(|local| local.display_name.as_deref())
+            own_agent_name
+                .as_deref()
+                .or_else(|| local.and_then(|local| local.display_name.as_deref()))
         } else {
             remote.map(|record| record.profile.data.display_name.as_str())
         }
         .unwrap_or(&card.data.name);
+        let address = if agent {
+            card.data.oid()
+        } else {
+            card.data.address_label()
+        };
         let photo = if own {
             local
                 .and_then(|local| local.avatar.as_ref()?.data.as_ref())
@@ -2233,7 +2432,6 @@ impl App {
                 .values()
                 .find_map(|link| link.avatars.get(&card.data.key))
         });
-        let agent = card.data.role == Role::Agent;
         let narrow = ui.available_width() < 340.;
         let mut photo_clicked = false;
         visual::profile_hero(ui, |ui| {
@@ -2246,8 +2444,8 @@ impl App {
                     ui.add(egui::Label::new(RichText::new(name).size(25.).strong()).truncate())
                         .on_hover_text(name);
                     ui.weak(format!(
-                        "@{} · {}",
-                        card.data.handle,
+                        "{} · {}",
+                        address,
                         if agent { "Ajan" } else { "İnsan" }
                     ));
                     photo_clicked |= ui
@@ -2272,12 +2470,8 @@ impl App {
                         )
                         .on_hover_text(name);
                         ui.add(
-                            egui::Label::new(
-                                RichText::new(format!("@{}", card.data.handle))
-                                    .size(12.)
-                                    .color(MUTED),
-                            )
-                            .truncate(),
+                            egui::Label::new(RichText::new(&address).size(12.).color(MUTED))
+                                .truncate(),
                         );
                         visual::label_icon(
                             ui,
@@ -2325,28 +2519,32 @@ impl App {
                     }
                 });
             });
-            if local.is_some_and(|local| local.friend(self.id(), &card.data.key).is_some())
-                && let Some(device) = remote.and_then(|r| r.device.as_ref())
-            {
-                ui.collapsing("Cihaz özeti", |ui| {
-                    profile_value(ui, "Sistem", &device.data.system);
-                    profile_value(ui, "Mimari", &device.data.architecture);
-                    profile_value(ui, "İşlemci", &device.data.processor);
-                    profile_value(ui, "Bellek", &device.data.memory);
-                });
+            let device = if own {
+                profile
+                    .and_then(|profile| profile.origin.as_ref())
+                    .map(|origin| &origin.device)
+            } else if local.is_some_and(|local| local.friend(self.id(), &card.data.key).is_some()) {
+                remote
+                    .and_then(|record| record.device.as_ref())
+                    .map(|device| &device.data)
+            } else {
+                None
+            };
+            if let Some(device) = device {
+                ui.collapsing("Cihaz özeti", |ui| show_device(ui, device));
             }
         }
         if !own {
             ui.add_space(7.);
             if allow_open_chat
                 && let Some(selection) = self.direct_chat(&card.data.key)
-                && ui.add(visual::primary(ui, "Sohbet aç")).clicked()
+                && visual::primary_icon(ui, Outline::Chat, "Sohbet aç").clicked()
             {
                 self.profile_card = None;
                 self.open_chat(selection);
             }
             if self.preferences.developer_mode
-                && ui.button("Kişi kartını kopyala").clicked()
+                && visual::action_button(ui, Outline::Copy, "Kişi kartını kopyala").clicked()
                 && let Ok(code) = pack("card", card)
             {
                 ui.ctx().copy_text(code);
@@ -2459,13 +2657,18 @@ impl App {
                     if !archive {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             visual::icon_menu(ui, Outline::Plus, "Yeni sohbet", true, |ui| {
-                                if ui.button("Bir kişiyle konuş").clicked() {
+                                if visual::menu_item(ui, Outline::Chat, "Bir kişiyle konuş")
+                                    .clicked()
+                                {
                                     self.adding_contact = false;
                                     self.showing_requests = false;
                                     self.page = Page::Contacts;
                                     ui.close();
                                 }
-                                if self.role == Role::Human && ui.button("Grup oluştur").clicked() {
+                                if self.role == Role::Human
+                                    && visual::menu_item(ui, Outline::People, "Grup oluştur")
+                                        .clicked()
+                                {
                                     self.new_group_open = true;
                                     ui.close();
                                 }
@@ -2476,12 +2679,14 @@ impl App {
                 visual::inbox_search(ui, &mut self.chat_search);
                 ui.horizontal_wrapped(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.;
-                    for (filter, title) in [
-                        (ChatFilter::All, "Tümü"),
-                        (ChatFilter::Unread, "Okunmamış"),
-                        (ChatFilter::Groups, "Gruplar"),
+                    for (filter, icon, title) in [
+                        (ChatFilter::All, Outline::Chat, "Tümü"),
+                        (ChatFilter::Unread, Outline::Bell, "Okunmamış"),
+                        (ChatFilter::Groups, Outline::People, "Gruplar"),
                     ] {
-                        if visual::inbox_filter(ui, title, self.chat_filter == filter).clicked() {
+                        if visual::inbox_filter(ui, icon, title, self.chat_filter == filter)
+                            .clicked()
+                        {
                             self.chat_filter = filter;
                         }
                     }
@@ -2585,27 +2790,43 @@ impl App {
                             avatar,
                         );
                         row.context_menu(|ui| {
-                            if ui.button("Sohbeti aç").clicked() {
+                            if visual::menu_item(ui, Outline::Chat, "Sohbeti aç").clicked() {
                                 self.choose(selection.clone());
                                 ui.close();
                             }
                             if ui
-                                .add_enabled(has_history, egui::Button::new("Sohbeti temizle"))
+                                .add_enabled_ui(has_history, |ui| {
+                                    visual::menu_item(ui, Outline::Trash, "Sohbeti temizle")
+                                })
+                                .inner
                                 .clicked()
                             {
                                 self.pending_clear = Some((selection.clone(), name.clone()));
                                 ui.close();
                             }
-                            if ui
-                                .button(if archive {
+                            if visual::menu_item(
+                                ui,
+                                Outline::Archive,
+                                if archive {
                                     "Arşivden çıkar"
                                 } else {
                                     "Arşivle"
-                                })
-                                .clicked()
+                                },
+                            )
+                            .clicked()
                             {
                                 self.command(Command::Archive(selection.clone(), !archive));
                                 ui.close();
+                            }
+                            if let Some(peer) = peer.as_ref()
+                                && let Some(active) = self.direct_chat(&peer.data.key)
+                                && active == selection
+                            {
+                                ui.menu_button(
+                                    RichText::new("⚙ Host yönetimi")
+                                        .color(HOST_MANAGEMENT_BLUE),
+                                    |ui| self.host_management_actions(ui, &active),
+                                );
                             }
                         });
                         if row.clicked() {
@@ -2667,10 +2888,13 @@ impl App {
                         if self.view.is_some() {
                             ui.add_space(7.);
                             if archive {
-                                if ui.button("Sohbetlere dön").clicked() {
+                                if visual::action_button(ui, Outline::Chat, "Sohbetlere dön")
+                                    .clicked()
+                                {
                                     self.page = Page::Chats;
                                 }
-                            } else if ui.add(visual::primary(ui, "Kişi ekle")).clicked() {
+                            } else if visual::primary_icon(ui, Outline::Plus, "Kişi ekle").clicked()
+                            {
                                 self.page = Page::Contacts;
                                 self.adding_contact = true;
                                 self.showing_requests = false;
@@ -2682,6 +2906,11 @@ impl App {
     }
 
     fn conversation(&mut self, ui: &mut Ui, s: Selection, link: Link, room: Room) {
+        let queue_offline = !link.certificate_rejected
+            && self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.local.oid_directory.is_some());
         if !link.online {
             if self
                 .message_details
@@ -2719,15 +2948,8 @@ impl App {
                     Layout::right_to_left(Align::Center),
                     |ui| {
                         visual::icon_menu(ui, Outline::More, "Sohbet menüsü", false, |ui| {
-                            if !room.group
-                                && !room.closed
-                                && ui.button("Arkadaşlıktan çıkar").clicked()
-                            {
-                                self.pending_removal = Some(s.clone());
-                                ui.close();
-                            }
                             let archived = link.archived.contains(&room.id);
-                            if visual::work_tab(
+                            if visual::menu_item(
                                 ui,
                                 Outline::Archive,
                                 if archived {
@@ -2735,7 +2957,6 @@ impl App {
                                 } else {
                                     "Arşivle"
                                 },
-                                false,
                             )
                             .clicked()
                             {
@@ -2745,30 +2966,48 @@ impl App {
                             if link.online
                                 && let Some(first) = messages.first()
                                 && first.seq > link.cleared_through(room.id) + 1
-                                && ui.button("Önceki mesajlar").clicked()
+                                && visual::menu_item(ui, Outline::Refresh, "Önceki mesajlar")
+                                    .clicked()
                             {
                                 self.command(Command::History(s.clone(), first.seq));
                                 ui.close();
                             }
                             if ui
-                                .add_enabled(
-                                    !messages.is_empty(),
-                                    egui::Button::new("Sohbeti temizle"),
-                                )
+                                .add_enabled_ui(!messages.is_empty(), |ui| {
+                                    visual::menu_item(ui, Outline::Trash, "Sohbeti temizle")
+                                })
+                                .inner
                                 .clicked()
                             {
                                 self.pending_clear = Some((s.clone(), room.name.clone()));
                                 ui.close();
                             }
                             if link.online && room.group && room.active && !room.closed {
-                                if owner && ui.button("Davet et").clicked() {
+                                if owner
+                                    && visual::menu_item(ui, Outline::Plus, "Davet et").clicked()
+                                {
                                     self.invite = !self.invite;
                                     ui.close();
                                 }
-                                if !owner && ui.button("Gruptan ayrıl").clicked() {
+                                if !owner
+                                    && visual::menu_item_danger(ui, Outline::Cross, "Gruptan ayrıl")
+                                        .clicked()
+                                {
                                     self.command(Command::Leave(s.clone()));
                                     ui.close();
                                 }
+                            }
+                            if !room.group
+                                && !room.closed
+                                && visual::menu_item_danger(
+                                    ui,
+                                    Outline::Cross,
+                                    "Arkadaşlıktan çıkar",
+                                )
+                                .clicked()
+                            {
+                                self.pending_removal = Some(s.clone());
+                                ui.close();
                             }
                         });
                         if visual::rail_button(
@@ -2817,7 +3056,7 @@ impl App {
                                 } else if room.group {
                                     format!("{} üye", room.members.len())
                                 } else if let Some(peer) = peer {
-                                    format!("@{}", peer.data.handle)
+                                    peer.data.address_label()
                                 } else {
                                     "Bire bir sohbet".to_owned()
                                 };
@@ -2834,7 +3073,11 @@ impl App {
             ui.collapsing(format!("{} üye", room.members.len()), |ui| {
                 for member in &room.members {
                     ui.horizontal(|ui| {
-                        ui.label(format!("{}  @{}", member.data.name, member.data.handle));
+                        ui.label(format!(
+                            "{}  {}",
+                            member.data.name,
+                            member.data.address_label()
+                        ));
                         if link.online
                             && owner
                             && !room.closed
@@ -2859,6 +3102,16 @@ impl App {
                     }
                 }
             });
+        }
+        if !room.group
+            && room.members.iter().any(|card| {
+                self.view
+                    .as_ref()
+                    .and_then(|view| view.local.online_peer.as_deref())
+                    == Some(&card.data.key)
+            })
+        {
+            ui.colored_label(Color32::from_rgb(105, 199, 143), "Çevrimiçi");
         }
         if link.online && self.invite && room.group && room.active && !room.closed && owner {
             ui.strong("Kişi davet et");
@@ -2937,7 +3190,7 @@ impl App {
             } else {
                 0
             });
-            self.chat_composer(ui, &s, &room, limit, link.online);
+            self.chat_composer(ui, &s, &room, limit, link.online || queue_offline);
         } else if link.online && !room.group {
             ui.weak(if removal_pending {
                 "Kaldırma bekliyor"
@@ -2951,7 +3204,7 @@ impl App {
             .get(&Self::draft_key(&s))
             .unwrap_or(&self.preferences.wallpaper);
         visual::wallpaper(ui, ui.available_rect_before_wrap(), wallpaper);
-        if !link.online {
+        if !link.online && !queue_offline {
             if visual::offline_curtain(
                 ui,
                 link.certificate_rejected.then(|| connection_help(&link)),
@@ -3067,13 +3320,7 @@ impl App {
                     } else {
                         "Bekliyor · Bağlantı gelince gönderilecek"
                     };
-                    let size = visual::measure_bubble(
-                        ui,
-                        &item.draft.text,
-                        stamp,
-                        if item.error.is_some() { 94. } else { 0. },
-                        0,
-                    );
+                    let size = visual::measure_bubble(ui, &item.draft.text, stamp, 104., 1);
                     let (pending_response, _) = visual::bubble_lane(ui, true, &size, false, |ui| {
                         if let Some(path) = &item.binary {
                             let name = path
@@ -3108,8 +3355,8 @@ impl App {
                                 RichText::new(short(&file.name, 30)),
                             );
                         }
-                        visual::bubble_text(ui, &size, &item.draft.text, stamp, stamp, MUTED, 0);
-                        if item.error.is_some() && ui.link("Yeniden dene").clicked() {
+                        visual::bubble_text(ui, &size, &item.draft.text, stamp, stamp, MUTED, 1);
+                        if ui.link("Yeniden gönder").clicked() {
                             self.command(Command::Retry(s.clone(), item.draft.id));
                         }
                         if self.preferences.developer_mode && ui.link("Gönderimi incele").clicked()
@@ -3341,8 +3588,8 @@ impl App {
                                 {
                                     if ui
                                         .small_button(format!(
-                                            "{} · @{}",
-                                            member.data.name, member.data.handle
+                                            "{} · {}",
+                                            member.data.name, member.data.address_label()
                                         ))
                                         .clicked()
                                     {
@@ -3541,10 +3788,14 @@ impl App {
                                 egui::Popup::menu(&attach_btn).show(|ui| {
                                     #[cfg(any(windows, target_os = "linux"))]
                                     if ui
-                                        .add_enabled(
-                                            limit > 0,
-                                            egui::Button::new("Cihazdan dosya seç"),
-                                        )
+                                        .add_enabled_ui(limit > 0, |ui| {
+                                            visual::menu_item(
+                                                ui,
+                                                Outline::Folder,
+                                                "Cihazdan dosya seç",
+                                            )
+                                        })
+                                        .inner
                                         .clicked()
                                     {
                                         ui.close();
@@ -3867,14 +4118,21 @@ impl App {
                             .iter()
                             .any(|suffix| file.name.to_lowercase().ends_with(suffix));
                     let label = format!("{} · {}", short(&file.name, 26), file_size(file.bytes));
-                    if ui
-                        .button(label)
-                        .on_hover_text(if is_image {
-                            "Fotoğrafı aç"
+                    if visual::action_button(
+                        ui,
+                        if is_image {
+                            Outline::Eye
                         } else {
-                            "Dosyayı kaydet"
-                        })
-                        .clicked()
+                            Outline::Attachment
+                        },
+                        &label,
+                    )
+                    .on_hover_text(if is_image {
+                        "Fotoğrafı aç"
+                    } else {
+                        "Dosyayı kaydet"
+                    })
+                    .clicked()
                     {
                         if is_image {
                             open = true;
@@ -3913,6 +4171,10 @@ impl App {
                 let (job, tags) = mention_body(&body, room, colors.accent);
                 if tags.is_empty() {
                     visual::bubble_text(ui, &size, &body, &stamp, &title, color, checks);
+                    if status == Some(DeliveryStatus::Sent) && ui.link("Yeniden gönder").clicked()
+                    {
+                        self.command(Command::RetryDelivery(selection.clone(), message.seq));
+                    }
                 } else {
                     let (pos, galley, response) = egui::Label::new(job)
                         .wrap()
@@ -3942,7 +4204,7 @@ impl App {
                     self.page = Page::Contacts;
                 }
                 if let Some((code, label)) = connection_code
-                    && ui.button(format!("{label} · Aç")).clicked()
+                    && visual::action_button(ui, Outline::Link, &format!("{label} · Aç")).clicked()
                 {
                     self.import = code.to_owned();
                     self.adding_contact = true;
@@ -3980,7 +4242,10 @@ impl App {
                 if mine && message.undo_until_ms > 0 {
                     let allowed = crate::protocol::now_ms() <= message.undo_until_ms;
                     if ui
-                        .add_enabled(allowed, egui::Button::new("Sil · geri al"))
+                        .add_enabled_ui(allowed, |ui| {
+                            visual::menu_item_danger(ui, Outline::Trash, "Sil · geri al")
+                        })
+                        .inner
                         .on_hover_text("İlk 0,5 saniye içinde herkes için geri al")
                         .clicked()
                     {
@@ -4022,7 +4287,9 @@ impl App {
                                     activity.room == message.room && activity.source == message.seq
                                 })
                             }));
-                if workspace_start && ui.button("Görevi yönlendir").clicked() {
+                if workspace_start
+                    && visual::menu_item(ui, Outline::Edit, "Görevi yönlendir").clicked()
+                {
                     self.reply = Some((
                         message.seq,
                         message.author.data.name.clone(),
@@ -4035,14 +4302,17 @@ impl App {
                 if workspace_start {
                     let commands = if goal_start {
                         [
-                            ("Görev durumu", "/goal status"),
-                            ("Görevi durdur", "/goal stop"),
+                            (Outline::Goal, "Görev durumu", "/goal status"),
+                            (Outline::Stop, "Görevi durdur", "/goal stop"),
                         ]
                     } else {
-                        [("Görev durumu", "/durum"), ("Görevi durdur", "/durdur")]
+                        [
+                            (Outline::Agent, "Görev durumu", "/durum"),
+                            (Outline::Stop, "Görevi durdur", "/durdur"),
+                        ]
                     };
-                    for (label, verb) in commands {
-                        if ui.button(label).clicked() {
+                    for (icon, label, verb) in commands {
+                        if visual::menu_item(ui, icon, label).clicked() {
                             self.command(Command::SendDraft(
                                 selection.clone(),
                                 uuid::Uuid::new_v4(),
@@ -4064,17 +4334,17 @@ impl App {
                         .iter()
                         .any(|card| card.data.role == Role::Agent)
                 {
-                    ui.menu_button("Ajandan inceleme iste", |ui| {
+                    ui.menu_button("✦ Ajandan inceleme iste", |ui| {
                         for card in room
                             .members
                             .iter()
                             .filter(|card| card.data.role == Role::Agent)
                         {
-                            if ui.button(&card.data.name).clicked() {
+                            if visual::menu_item(ui, Outline::Agent, &card.data.name).clicked() {
                                 self.command(Command::SendModeDraft(
                                     selection.clone(),
                                     uuid::Uuid::new_v4(),
-                                    format!("@{} · İnceleme isteği", card.data.handle),
+                                    format!("{} · İnceleme isteği", card.data.address_label()),
                                     Some(message.seq),
                                     None,
                                     Some(MessageMode::GroupReview {
@@ -4086,7 +4356,7 @@ impl App {
                         }
                     });
                 }
-                if ui.button("Yanıtla").clicked() {
+                if visual::menu_item(ui, Outline::Chat, "Yanıtla").clicked() {
                     self.reply = Some((
                         message.seq,
                         message.author.data.name.clone(),
@@ -4096,17 +4366,19 @@ impl App {
                 }
                 #[cfg(any(windows, target_os = "linux"))]
                 if let Some(file) = &message.attachment
-                    && ui.button("Eki kaydet").clicked()
+                    && visual::menu_item(ui, Outline::Attachment, "Eki kaydet").clicked()
                     && let Some(path) = rfd::FileDialog::new().set_file_name(&file.name).save_file()
                 {
                     self.command(Command::Download(selection.clone(), message.seq, path));
                     ui.close();
                 }
-                if ui.button("Mesaj bilgisi").clicked() {
+                if visual::menu_item(ui, Outline::Eye, "Mesaj bilgisi").clicked() {
                     self.message_details = Some((selection.clone(), message.seq));
                     ui.close();
                 }
-                if !message.text.is_empty() && ui.button("Metni kopyala").clicked() {
+                if !message.text.is_empty()
+                    && visual::menu_item(ui, Outline::Copy, "Metni kopyala").clicked()
+                {
                     ui.ctx().copy_text(message.text.clone());
                     ui.close();
                 }
@@ -4215,8 +4487,7 @@ impl App {
             })
             .count();
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(!self.showing_requests, "Tüm kişiler")
+            if visual::work_tab(ui, Outline::People, "Tüm kişiler", !self.showing_requests)
                 .clicked()
             {
                 self.showing_requests = false;
@@ -4226,21 +4497,17 @@ impl App {
             } else {
                 format!("İstekler ({pending})")
             };
-            if ui
-                .selectable_label(self.showing_requests, requests)
-                .clicked()
-            {
+            if visual::work_tab(ui, Outline::Bell, &requests, self.showing_requests).clicked() {
                 self.showing_requests = true;
             }
-            if ui.add(visual::primary(ui, "Kişi ekle")).clicked() {
+            if visual::primary_icon(ui, Outline::Plus, "Kişi ekle").clicked() {
                 self.adding_contact = !self.adding_contact;
                 self.showing_requests = false;
             }
         });
         ui.add_space(10.);
         if let Some(identity) = &self.identity
-            && ui
-                .button("Kişi kartımı kopyala")
+            && visual::action_button(ui, Outline::Copy, "Kişi kartımı kopyala")
                 .on_hover_text(
                     "Sohbeti açacak kişiye gönder. O kişi sana bir sohbet daveti oluşturabilir.",
                 )
@@ -4258,8 +4525,8 @@ impl App {
             visual::sheet(ui, |ui| {
                 ui.heading(&route.data.card.data.name);
                 ui.weak(format!(
-                    "@{} · {}",
-                    route.data.card.data.handle,
+                    "{} · {}",
+                    route.data.card.data.address_label(),
                     if route.data.card.data.role == Role::Agent {
                         "Ajan"
                     } else {
@@ -4336,6 +4603,31 @@ impl App {
             ui.add_space(8.);
         }
         let adding_contact = self.adding_contact;
+        if adding_contact {
+            visual::sheet(ui, |ui| {
+                ui.strong("OID ile arkadaş ekle");
+                ui.horizontal_wrapped(|ui| {
+                    let input = ui.add(
+                        egui::TextEdit::singleline(&mut self.contact_oid)
+                            .hint_text("ABCD123456")
+                            .desired_width(134.),
+                    );
+                    let oid = self.contact_oid.trim().to_ascii_uppercase();
+                    if (ui
+                        .add_enabled(
+                            crate::protocol::valid_oid(&oid),
+                            egui::Button::new("Arkadaşlık isteği gönder"),
+                        )
+                        .clicked()
+                        || input.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                        && crate::protocol::valid_oid(&oid)
+                    {
+                        self.command(Command::AddByOid(oid));
+                    }
+                });
+            });
+            ui.add_space(8.);
+        }
         let mut import = |ui: &mut Ui| {
             visual::sheet(ui, |ui| {
                 visual::label_icon(ui, Outline::Link, RichText::new("Bağlantı ekle").heading());
@@ -4365,13 +4657,17 @@ impl App {
                 );
                 let submit = ui
                     .horizontal_wrapped(|ui| {
-                        if ui.button("Bağlantı yapıştır").clicked() {
+                        if visual::action_button(ui, Outline::Copy, "Bağlantı yapıştır").clicked()
+                        {
                             input.request_focus();
                             ui.ctx()
                                 .send_viewport_cmd(egui::ViewportCommand::RequestPaste);
                         }
-                        ui.add_enabled(!self.import.trim().is_empty(), visual::primary(ui, action))
-                            .clicked()
+                        ui.add_enabled_ui(!self.import.trim().is_empty(), |ui| {
+                            visual::primary_icon(ui, Outline::Link, action)
+                        })
+                        .inner
+                        .clicked()
                     })
                     .inner;
                 if submit
@@ -4426,6 +4722,7 @@ impl App {
             c.data.handle.contains(&query) || c.data.name.to_lowercase().contains(&query)
         }) {
             shown += 1;
+            let direct_chat = self.direct_chat(&card.data.key);
             ui.push_id(&card.data.key, |ui| {
                 visual::sheet(ui, |ui| {
                     ui.horizontal_wrapped(|ui| {
@@ -4446,21 +4743,21 @@ impl App {
                                 self.open_profile(card.clone());
                             }
                             let label = if card.data.role == Role::Agent {
-                                format!("@{} · Ajan", card.data.handle)
+                                format!("{} · Ajan", card.data.address_label())
                             } else {
-                                format!("@{}", card.data.handle)
+                                card.data.address_label()
                             };
                             ui.weak(label);
-                            let own_hosted = self.direct_chat(&card.data.key).and_then(|dm| {
-                                let own_pin = local.own_pin.as_deref()?;
-                                (dm.host == own_pin)
-                                    .then(|| {
-                                        local.hosts.get(&dm.host).map(|link| link.address.socket)
-                                    })
-                                    .flatten()
-                            });
-                            if let Some(socket) = own_hosted {
-                                ui.weak(format!("Host · Bu cihaz ({socket})"));
+                            if let Some((host, online)) = direct_chat
+                                .as_ref()
+                                .and_then(|selection| self.chat_host_status(selection))
+                            {
+                                let status = if online {
+                                    "Çevrimiçi"
+                                } else {
+                                    "Çevrimdışı"
+                                };
+                                ui.weak(format!("Sohbetin hostları · {host} · {status}"));
                             } else if let Some(saved) = local.peer_host(&card.data.key) {
                                 let online =
                                     local.hosts.get(&saved.pin).is_some_and(|link| link.online);
@@ -4475,13 +4772,26 @@ impl App {
                             }
                         });
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.menu_button("Diğer", |ui| self.person_actions(ui, card));
-                            if let Some(selection) = self.direct_chat(&card.data.key) {
-                                if ui.button("Sohbet aç").clicked() {
-                                    self.open_chat(selection);
+                            visual::icon_menu(ui, Outline::More, "Diğer", false, |ui| {
+                                self.person_actions(ui, card);
+                            });
+                            if let Some(selection) = direct_chat {
+                                ui.menu_button(
+                                    RichText::new("⚙ Host yönetimi").color(HOST_MANAGEMENT_BLUE),
+                                    |ui| self.host_management_actions(ui, &selection),
+                                );
+                                if visual::action_button(ui, Outline::Chat, "Sohbet aç").clicked()
+                                {
+                                    self.open_chat(selection.clone());
+                                }
+                                if visual::danger_button(ui, Outline::Cross, "Arkadaşlıktan çıkar")
+                                    .clicked()
+                                {
+                                    self.pending_removal = Some(selection);
                                 }
                             } else if !local.already_requested(self.id(), &card.data.key)
-                                && ui.button("Davet oluştur").clicked()
+                                && visual::action_button(ui, Outline::Plus, "Davet oluştur")
+                                    .clicked()
                             {
                                 self.begin_contact_action(ContactAction::Offer(card.clone()));
                                 self.showing_requests = true;
@@ -4527,6 +4837,25 @@ impl App {
             })
     }
 
+    fn chat_host_status(&self, selection: &Selection) -> Option<(String, bool)> {
+        let local = &self.view.as_ref()?.local;
+        let link = local.hosts.get(&selection.host)?;
+        let room = link.rooms.iter().find(|room| room.id == selection.room)?;
+        let host = if local.own_pin.as_deref() == Some(selection.host.as_str()) {
+            "Bu cihaz".to_owned()
+        } else {
+            room.members
+                .iter()
+                .find(|member| member.data.key == room.owner)
+                .or_else(|| local.host_owner(&selection.host, self.id()))
+                .map_or_else(
+                    || link.address.socket.to_string(),
+                    |card| card.data.name.clone(),
+                )
+        };
+        Some((host, link.online))
+    }
+
     fn open_chat(&mut self, selection: Selection) {
         let archived = self
             .view
@@ -4541,8 +4870,13 @@ impl App {
 
     fn contact_requests(&mut self, ui: &mut Ui, local: &crate::session::Local) {
         ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.outgoing_requests, false, "Gelen");
-            ui.selectable_value(&mut self.outgoing_requests, true, "Gönderilen");
+            if visual::work_tab(ui, Outline::Bell, "Gelen", !self.outgoing_requests).clicked() {
+                self.outgoing_requests = false;
+            }
+            if visual::work_tab(ui, Outline::SendUp, "Gönderilen", self.outgoing_requests).clicked()
+            {
+                self.outgoing_requests = true;
+            }
         });
         let mut any = false;
         if self.outgoing_requests {
@@ -4574,18 +4908,96 @@ impl App {
         }
     }
 
+    fn host_management_actions(&mut self, ui: &mut Ui, selection: &Selection) {
+        let state = self.view.as_ref().and_then(|view| {
+            let link = view.local.hosts.get(&selection.host)?;
+            let room = link.rooms.iter().find(|room| room.id == selection.room)?;
+            Some((
+                room.active && !room.closed && !room.group,
+                view.local.own_pin.as_deref() == Some(selection.host.as_str()),
+                link.room_backups.get(&selection.room).cloned(),
+            ))
+        });
+        let Some((active, is_primary, backup)) = state else {
+            ui.weak("Sohbet hostu kullanılamıyor.");
+            return;
+        };
+        if !active {
+            ui.weak("Yalnızca etkin bire bir sohbetlerde kullanılabilir.");
+            return;
+        }
+
+        let me = self.id().to_owned();
+        if let Some(backup) = backup {
+            if let Some(address) = &backup.address {
+                ui.weak(format!("Yedek host kayıtlı · {}", address.socket));
+                if backup.saved_revision == Some(backup.revision) {
+                    ui.colored_label(HOST_MANAGEMENT_BLUE, "Yedek güncel");
+                } else {
+                    ui.colored_label(HOST_MANAGEMENT_BLUE, "Yedek eşitleniyor");
+                }
+            } else if backup.actor == me {
+                ui.weak("Yedek host isteği geldi; kabul bekleniyor.");
+            } else {
+                ui.weak("Yedek host onayı bekleniyor.");
+            }
+            ui.weak("Ana host devri bu sürümde kullanılamıyor.");
+
+            if !is_primary && backup.actor == me && backup.address.is_none() {
+                if visual::menu_item_tinted(
+                    ui,
+                    Outline::Check,
+                    "Yedekliği kabul et",
+                    Some(HOST_MANAGEMENT_BLUE),
+                )
+                .clicked()
+                {
+                    self.command(Command::AcceptHostBackup(selection.clone()));
+                    ui.close();
+                }
+            }
+            if is_primary || backup.actor == me {
+                if visual::menu_item_tinted(
+                    ui,
+                    Outline::Trash,
+                    "Yedek hostu çıkar",
+                    Some(HOST_MANAGEMENT_BLUE),
+                )
+                .clicked()
+                {
+                    self.pending_host_backup_removal = Some(selection.clone());
+                    ui.close();
+                }
+            }
+        } else if is_primary {
+            if visual::menu_item_tinted(
+                ui,
+                Outline::Plus,
+                "Yedek host ekle",
+                Some(HOST_MANAGEMENT_BLUE),
+            )
+            .clicked()
+            {
+                self.command(Command::RequestHostBackup(selection.clone()));
+                ui.close();
+            }
+        } else {
+            ui.weak("Yedek host isteğini yalnızca ana host başlatabilir.");
+        }
+    }
+
     fn person_actions(&mut self, ui: &mut Ui, card: &Card) {
-        if ui.button("Profili aç").clicked() {
+        if visual::menu_item(ui, Outline::People, "Profili aç").clicked() {
             self.open_profile(card.clone());
             ui.close();
         }
-        if ui.button("Kişi kartını kopyala").clicked()
+        if visual::menu_item(ui, Outline::Copy, "Kişi kartını kopyala").clicked()
             && let Ok(code) = pack("card", card)
         {
             ui.ctx().copy_text(code);
             ui.close();
         }
-        if ui.button("Kişinin host adresini kaydet").clicked() {
+        if visual::menu_item(ui, Outline::Host, "Kişinin host adresini kaydet").clicked() {
             self.peer_host_target = Some(card.data.key.clone());
             self.peer_host_input.clear();
             ui.close();
@@ -4609,9 +5021,12 @@ impl App {
                 .flatten()
         });
         if let Some(ticket) = pending_ticket {
-            if ui
-                .button("Bu kişiye özel davet bağlantısını kopyala")
-                .clicked()
+            if visual::menu_item(
+                ui,
+                Outline::Link,
+                "Bu kişiye özel davet bağlantısını kopyala",
+            )
+            .clicked()
                 && let Ok(code) = pack("invite", &ticket)
             {
                 ui.ctx().copy_text(code);
@@ -4619,8 +5034,7 @@ impl App {
                 ui.close();
             }
         } else if let Some(host_addr) = own_room_host
-            && ui
-                .button("Bu kişiye özel host bağlantımı kopyala")
+            && visual::menu_item(ui, Outline::Link, "Bu kişiye özel host bağlantımı kopyala")
                 .clicked()
             && let Ok(code) = pack("host", &host_addr)
         {
@@ -4628,29 +5042,15 @@ impl App {
             self.notice = "Sabit host bağlantın kopyalandı.".into();
             ui.close();
         }
-        let room = self.view.as_ref().and_then(|view| {
-            view.local.hosts.iter().find_map(|(pin, link)| {
-                link.rooms
-                    .iter()
-                    .find(|room| {
-                        !room.group
-                            && !room.closed
-                            && room
-                                .members
-                                .iter()
-                                .any(|member| member.data.key == card.data.key)
-                    })
-                    .map(|room| Selection {
-                        host: pin.clone(),
-                        room: room.id,
-                    })
-            })
-        });
-        if let Some(room) = room
-            && ui.button("Arkadaşlıktan çıkar").clicked()
-        {
-            self.pending_removal = Some(room);
-            ui.close();
+        if let Some(selection) = self.direct_chat(&card.data.key) {
+            ui.menu_button(
+                RichText::new("⚙ Host yönetimi").color(HOST_MANAGEMENT_BLUE),
+                |ui| self.host_management_actions(ui, &selection),
+            );
+            if visual::menu_item_danger(ui, Outline::Cross, "Arkadaşlıktan çıkar").clicked() {
+                self.pending_removal = Some(selection);
+                ui.close();
+            }
         }
     }
 
@@ -4677,11 +5077,22 @@ impl App {
             })
             .collect();
         if !cards.is_empty() {
-            ui.heading("Bu cihazdaki hesaplar");
+            visual::label_icon(
+                ui,
+                Outline::People,
+                RichText::new("Bu cihazdaki hesaplar").heading(),
+            );
             for card in cards {
-                if ui
-                    .button(format!("{} · @{}", card.data.name, card.data.handle))
-                    .clicked()
+                if visual::action_button(
+                    ui,
+                    if card.data.role == Role::Agent {
+                        Outline::Agent
+                    } else {
+                        Outline::People
+                    },
+                    &format!("{} · {}", card.data.name, card.data.address_label()),
+                )
+                .clicked()
                 {
                     self.command(Command::OfferLocal(card));
                 }
@@ -4821,12 +5232,43 @@ impl App {
                 ui.label("Bire bir sohbet iki taraf için salt okunur olur. Geçmiş ve ortak gruplar kalır.");
                 ui.horizontal(|ui| {
                     if ui.button("Vazgeç").clicked() { self.pending_removal = None; }
-                    if ui.button("Arkadaşlığı bitir").clicked() {
+                    if ui
+                        .button(RichText::new("Arkadaşlığı bitir").color(visual::INVALID))
+                        .clicked()
+                    {
                         self.command(Command::EndFriendship(selection));
                         self.pending_removal = None;
                     }
                 });
             });
+        }
+        if let Some(selection) = self.pending_host_backup_removal.clone() {
+            let mut open = true;
+            egui::Window::new("Yedek hostu çıkar")
+                .open(&mut open)
+                .collapsible(false)
+                .resizable(false)
+                .show(ctx, |ui| {
+                    ui.label(
+                        "Bu sohbetin yedek host kaydı kaldırılacak. Oda ve mesajlar silinmez.",
+                    );
+                    ui.weak("Yedek host hazır olsa bile bu işlem ana host devri yapmaz.");
+                    ui.horizontal(|ui| {
+                        if ui.button("Vazgeç").clicked() {
+                            self.pending_host_backup_removal = None;
+                        }
+                        if ui
+                            .button(RichText::new("Yedek hostu çıkar").color(HOST_MANAGEMENT_BLUE))
+                            .clicked()
+                        {
+                            self.command(Command::RemoveHostBackup(selection));
+                            self.pending_host_backup_removal = None;
+                        }
+                    });
+                });
+            if !open {
+                self.pending_host_backup_removal = None;
+            }
         }
         if let Some((selection, seq)) = &self.message_details
             && let Some(link) = self
@@ -4923,14 +5365,16 @@ impl App {
             if request.status == Status::Pending {
                 if let Some(ticket) = local.tickets.get(&t.id) {
                     if outgoing
-                        && ui.small_button("Davet bağlantısını kopyala").clicked()
+                        && visual::action_button(ui, Outline::Copy, "Davet bağlantısını kopyala")
+                            .clicked()
                         && let Ok(code) = pack("invite", ticket)
                     {
                         ui.ctx().copy_text(code);
                     }
                     if !outgoing
                         && let Some(operator) = &local.operator
-                        && ui.small_button("Operatör bağlantısını kopyala").clicked()
+                        && visual::action_button(ui, Outline::Copy, "Operatör bağlantısını kopyala")
+                            .clicked()
                     {
                         let mut ticket = ticket.clone();
                         if let Some(agent) = &self.identity {
@@ -4952,10 +5396,10 @@ impl App {
                                 && g.proof.data.host == pin
                         }));
                 if !outgoing && manual {
-                    if visual::work_tab(ui, Outline::Check, "Kabul et", false).clicked() {
+                    if visual::primary_icon(ui, Outline::Check, "Kabul et").clicked() {
                         self.command(Command::Decide(pin.into(), Box::new(request.clone()), true));
                     }
-                    if visual::work_tab(ui, Outline::Cross, "Reddet", false).clicked() {
+                    if visual::danger_button(ui, Outline::Cross, "Reddet").clicked() {
                         self.command(Command::Decide(
                             pin.into(),
                             Box::new(request.clone()),
@@ -4969,7 +5413,7 @@ impl App {
                     .hosts
                     .get(pin)
                     .is_some_and(|h| h.rooms.iter().any(|r| r.id == room))
-                    && ui.small_button("Sohbeti aç").clicked()
+                    && visual::action_button(ui, Outline::Chat, "Sohbeti aç").clicked()
                 {
                     self.page = if local.hosts[pin].archived.contains(&room) {
                         Page::Archive
@@ -5009,9 +5453,13 @@ impl App {
         let selected = self.bind.trim().parse::<SocketAddr>().ok();
         let port = self.connection_port();
         ui.horizontal_wrapped(|ui| {
-            if ui
-                .selectable_label(self.vpn_selected, "Özel VPN (Tailscale)")
-                .clicked()
+            if visual::work_tab(
+                ui,
+                Outline::Shield,
+                "Özel VPN (Tailscale)",
+                self.vpn_selected,
+            )
+            .clicked()
             {
                 self.vpn_selected = true;
                 if let Err(error) = self.refresh_interfaces() {
@@ -5019,8 +5467,7 @@ impl App {
                     self.notice = format!("{error:#}");
                 }
             }
-            if ui
-                .selectable_label(!self.vpn_selected, "Bu cihaz / yerel ağ")
+            if visual::work_tab(ui, Outline::Host, "Bu cihaz / yerel ağ", !self.vpn_selected)
                 .clicked()
             {
                 if self.vpn_selected {
@@ -5073,7 +5520,7 @@ impl App {
                     }
                 });
         }
-        if ui.button("Bağlantıyı yenile").clicked()
+        if visual::action_button(ui, Outline::Refresh, "Bağlantıyı yenile").clicked()
             && let Err(error) = self.refresh_interfaces()
         {
             self.vpn_address = None;
@@ -5123,14 +5570,14 @@ impl App {
                     "Aynı Wi-Fi veya ortak VPN’deki kişiler bu sabit adresten bağlanır."
                 });
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button("Sohbet bağlantısını kopyala").clicked()
+                    if visual::action_button(ui, Outline::Copy, "Sohbet bağlantısını kopyala")
+                        .clicked()
                         && let Ok(code) = pack("host", address)
                     {
                         ui.ctx().copy_text(code);
                         self.notice = "Sabit sohbet bağlantısı kopyalandı.".into();
                     }
-                    if ui
-                        .button("Kişi bağlantımı kopyala")
+                    if visual::action_button(ui, Outline::Link, "Kişi bağlantımı kopyala")
                         .on_hover_text(
                             "Karşı taraf bu bağlantıyla seni ve sabit host adresini önceden kaydedebilir.",
                         )
@@ -5138,7 +5585,9 @@ impl App {
                     {
                         self.command(Command::ShareContact);
                     }
-                    if !self.network_editing && ui.button("Sabit ağı değiştir").clicked() {
+                    if !self.network_editing
+                        && visual::action_button(ui, Outline::Edit, "Sabit ağı değiştir").clicked()
+                    {
                         self.network_editing = true;
                         self.bind = address.socket.to_string();
                         self.vpn_selected = on_vpn;
@@ -5152,17 +5601,17 @@ impl App {
                     ui.horizontal_wrapped(|ui| {
                         let bind = self.connection_target();
                         if ui
-                            .add_enabled(
-                                bind.is_some(),
-                                visual::primary(ui, "Sabit adresi güncelle"),
-                            )
+                            .add_enabled_ui(bind.is_some(), |ui| {
+                                visual::primary_icon(ui, Outline::Check, "Sabit adresi güncelle")
+                            })
+                            .inner
                             .clicked()
                             && let Some(bind) = bind
                         {
                             self.network_editing = false;
                             self.command(Command::ConnectNetwork(bind));
                         }
-                        if ui.button("Vazgeç").clicked() {
+                        if visual::action_button(ui, Outline::Cross, "Vazgeç").clicked() {
                             self.network_editing = false;
                             self.bind = address.socket.to_string();
                             self.vpn_selected = on_vpn;
@@ -5173,7 +5622,7 @@ impl App {
                     ui.label(
                         "Sohbetler durur ancak sabit host adresin korunur; tekrar açtığında aynı adres kullanılır.",
                     );
-                    if ui.button("Sohbetleri durdur").clicked() {
+                    if visual::danger_button(ui, Outline::Stop, "Sohbetleri durdur").clicked() {
                         self.command(Command::Stop);
                     }
                 });
@@ -5196,7 +5645,9 @@ impl App {
                         .and_then(|view| view.local.vpn_issue.as_deref())
                         .unwrap_or("VPN bağlantısı bekleniyor. Son kullanılan adres geri gelince sohbetler açılacak.");
                     ui.label(reason);
-                    if ui.button("Otomatik yeniden açmayı durdur").clicked() {
+                    if visual::action_button(ui, Outline::Stop, "Otomatik yeniden açmayı durdur")
+                        .clicked()
+                    {
                         self.command(Command::Stop);
                     }
                 }
@@ -5216,10 +5667,10 @@ impl App {
                         self.connection_target()
                     };
                     if ui
-                        .add_enabled(
-                            self.view.is_some() && reopen_target.is_some(),
-                            visual::primary(ui, "Sohbetleri aç"),
-                        )
+                        .add_enabled_ui(self.view.is_some() && reopen_target.is_some(), |ui| {
+                            visual::primary_icon(ui, Outline::Play, "Sohbetleri aç")
+                        })
+                        .inner
                         .clicked()
                         && let Some(bind) = reopen_target
                     {
@@ -5227,11 +5678,16 @@ impl App {
                         self.command(Command::ConnectNetwork(bind));
                     }
                     if let Some(saved) = saved_bind {
-                        if !self.network_editing && ui.button("Sabit ağı değiştir").clicked() {
+                        if !self.network_editing
+                            && visual::action_button(ui, Outline::Edit, "Sabit ağı değiştir")
+                                .clicked()
+                        {
                             self.network_editing = true;
                             self.bind = saved.to_string();
                             self.vpn_selected = on_vpn;
-                        } else if self.network_editing && ui.button("Vazgeç").clicked() {
+                        } else if self.network_editing
+                            && visual::action_button(ui, Outline::Cross, "Vazgeç").clicked()
+                        {
                             self.network_editing = false;
                             self.bind = saved.to_string();
                             self.vpn_selected = on_vpn;
@@ -5240,9 +5696,69 @@ impl App {
                 });
             }
         });
+        ui.add_space(8.);
+        visual::sheet(ui, |ui| {
+            ui.heading("OID dizini");
+            if let Some(directory) = self
+                .view
+                .as_ref()
+                .and_then(|view| view.local.oid_directory.clone())
+            {
+                ui.monospace(directory.socket.to_string());
+                if ui.button("Dizin bağlantısını kaldır").clicked() {
+                    self.command(Command::ConfigureDirectory(String::new()));
+                }
+            }
+            ui.horizontal_wrapped(|ui| {
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.directory_code)
+                        .hint_text("OID dizini bağlantı kodu")
+                        .desired_width(230.),
+                );
+                if ui
+                    .add_enabled(
+                        !self.directory_code.trim().is_empty(),
+                        egui::Button::new("Bağlan"),
+                    )
+                    .clicked()
+                {
+                    self.command(Command::ConfigureDirectory(self.directory_code.clone()));
+                }
+            });
+            if let Some(port) = self
+                .view
+                .as_ref()
+                .and_then(|view| view.local.oid_port)
+                .or_else(|| {
+                    self.identity
+                        .as_ref()
+                        .map(|identity| identity.card.data.oid_port())
+                })
+            {
+                ui.label(format!("Hesabın TCP portu · {port}"));
+            }
+            let mut background = self
+                .view
+                .as_ref()
+                .is_some_and(|view| view.local.background_receive);
+            if ui
+                .checkbox(
+                    &mut background,
+                    "Uygulama açık değilken arka planda port kullanarak mesaj alma",
+                )
+                .changed()
+            {
+                self.command(Command::BackgroundReceive(background));
+            }
+        });
+        ui.add_space(8.);
         ui.add_space(12.);
-        ui.heading("Kişiye özel kayıtlı hostlar");
-        if ui.button("Bağlantı yapıştır").clicked() {
+        visual::label_icon(
+            ui,
+            Outline::Link,
+            RichText::new("Kişiye özel kayıtlı hostlar").heading(),
+        );
+        if visual::action_button(ui, Outline::Plus, "Bağlantı yapıştır").clicked() {
             self.page = Page::Contacts;
             self.showing_requests = false;
             self.adding_contact = true;
@@ -5266,7 +5782,7 @@ impl App {
             shown_pins.insert(saved_addr.pin.clone());
             let peer_title = view.local.contacts.get(peer_key).map_or_else(
                 || "Kayıtlı kişi".into(),
-                |card| format!("{} · @{}", card.data.name, card.data.handle),
+                |card| format!("{} · {}", card.data.name, card.data.address_label()),
             );
             let link = view.local.hosts.get(&saved_addr.pin);
             let online = link.is_some_and(|item| item.online);
@@ -5279,14 +5795,19 @@ impl App {
                 ui.monospace(format!("Kişiye özel host · {}", saved_addr.socket));
                 ui.horizontal_wrapped(|ui| {
                     if let Some(selection) = dm.clone()
-                        && ui.button("Sohbet aç").clicked()
+                        && visual::action_button(ui, Outline::Chat, "Sohbet aç").clicked()
                     {
                         open_room = Some(selection);
                     }
-                    if !online && ui.button("Bağlantıyı kontrol et").clicked() {
+                    if !online
+                        && visual::action_button(ui, Outline::Refresh, "Bağlantıyı kontrol et")
+                            .clicked()
+                    {
                         refresh = Some(saved_addr.pin.clone());
                     }
-                    if self.preferences.developer_mode && ui.button("Teknik ayrıntılar").clicked()
+                    if self.preferences.developer_mode
+                        && visual::action_button(ui, Outline::Terminal, "Teknik ayrıntılar")
+                            .clicked()
                     {
                         inspect = Some(saved_addr.pin.clone());
                     }
@@ -5298,7 +5819,7 @@ impl App {
                 continue;
             }
             let name = if let Some(owner) = view.local.host_owner(pin, self.id()) {
-                format!("{} · @{}", owner.data.name, owner.data.handle)
+                format!("{} · {}", owner.data.name, owner.data.address_label())
             } else {
                 let names = link
                     .rooms
@@ -5330,11 +5851,15 @@ impl App {
                     ui.label(
                         "Sohbeti açan kişinin ChatOid uygulamasının açık olduğunu kontrol et.",
                     );
-                    if ui.button("Bağlantıyı kontrol et").clicked() {
+                    if visual::action_button(ui, Outline::Refresh, "Bağlantıyı kontrol et")
+                        .clicked()
+                    {
                         refresh = Some(pin.clone());
                     }
                 }
-                if self.preferences.developer_mode && ui.button("Teknik ayrıntılar").clicked() {
+                if self.preferences.developer_mode
+                    && visual::action_button(ui, Outline::Terminal, "Teknik ayrıntılar").clicked()
+                {
                     inspect = Some(pin.clone());
                 }
             });
@@ -5377,7 +5902,7 @@ impl App {
         };
         let local = view.local.clone();
         if local.operator.is_none() || !local.settings.workspace_jobs {
-            if ui.button("Ajan ayarlarını aç").clicked() {
+            if visual::action_button(ui, Outline::Settings, "Ajan ayarlarını aç").clicked() {
                 self.settings_tab = SettingsTab::Agent;
                 self.page = Page::Settings;
             }
@@ -5421,22 +5946,33 @@ impl App {
             self.tasks_tab = TasksTab::Running;
         }
         ui.horizontal_wrapped(|ui| {
-            for (tab, caption) in [
-                (TasksTab::Awaiting, format!("Onay bekleyen ({awaiting})")),
-                (TasksTab::Running, format!("Devam eden ({running})")),
-                (TasksTab::History, "Tamamlanan ve geçmiş".into()),
+            for (tab, icon, caption) in [
+                (
+                    TasksTab::Awaiting,
+                    Outline::Bell,
+                    format!("Onay bekleyen ({awaiting})"),
+                ),
+                (
+                    TasksTab::Running,
+                    Outline::Play,
+                    format!("Devam eden ({running})"),
+                ),
+                (
+                    TasksTab::History,
+                    Outline::Archive,
+                    "Tamamlanan ve geçmiş".into(),
+                ),
             ] {
-                if ui
-                    .selectable_label(self.tasks_tab == tab, caption)
-                    .clicked()
-                {
+                if visual::work_tab(ui, icon, &caption, self.tasks_tab == tab).clicked() {
                     self.tasks_tab = tab;
                     self.tasks_tab_manual = true;
                     self.focused_task = None;
                 }
             }
         });
-        if self.focused_task.is_some() && ui.button("Tüm görevleri göster").clicked() {
+        if self.focused_task.is_some()
+            && visual::action_button(ui, Outline::Agent, "Tüm görevleri göster").clicked()
+        {
             self.focused_task = None;
         }
         if self.focused_task.is_none() {
@@ -5507,8 +6043,9 @@ impl App {
         );
         if let Some(identity) = self.identity.as_ref() {
             ui.label(format!(
-                "{}  @{}",
-                identity.card.data.name, identity.card.data.handle
+                "{} · {}",
+                identity.display_name(),
+                identity.card.data.oid()
             ));
             if let Some(profile) = identity.agent_profile() {
                 ui.weak(format!("Model · {}", profile.model));
@@ -5526,7 +6063,7 @@ impl App {
             let parent = local
                 .display_name
                 .clone()
-                .unwrap_or_else(|| identity.card.data.name.clone());
+                .unwrap_or_else(|| identity.display_name());
             self.child_agent_settings(ui, &parent);
         }
         field(
@@ -5555,14 +6092,27 @@ impl App {
             ui.label(&view.codex);
         }
         let previous_provider = self.settings.provider;
-        egui::ComboBox::from_id_salt("chat-provider")
-            .selected_text(previous_provider.label())
-            .show_ui(ui, |ui| {
-                for provider in Provider::ALL {
-                    ui.selectable_value(&mut self.settings.provider, provider, provider.label());
-                }
-            });
-        self.settings_dirty |= previous_provider != self.settings.provider;
+        if self
+            .identity
+            .as_ref()
+            .and_then(Identity::agent_profile)
+            .is_some_and(|profile| profile.origin.is_some())
+        {
+            ui.strong(previous_provider.label());
+        } else {
+            egui::ComboBox::from_id_salt("chat-provider")
+                .selected_text(previous_provider.label())
+                .show_ui(ui, |ui| {
+                    for provider in Provider::ALL {
+                        ui.selectable_value(
+                            &mut self.settings.provider,
+                            provider,
+                            provider.label(),
+                        );
+                    }
+                });
+            self.settings_dirty |= previous_provider != self.settings.provider;
+        }
         let provider = self.settings.provider;
         self.settings_dirty |= field(
             ui,
@@ -5584,23 +6134,26 @@ impl App {
         if provider != Provider::Codex {
             ui.weak(format!("ChatOid, {} CLI oturumunu kullanır. Sohbet yanıtları seçtiğin sağlayıcıya gönderilir.", provider.label()));
         }
-        self.settings_dirty |= ui
-            .checkbox(
-                &mut self.settings.enabled,
-                "Yeni sohbet mesajlarını değerlendir",
-            )
-            .changed();
+        self.settings_dirty |= visual::toggle_card(
+            ui,
+            Outline::Chat,
+            &mut self.settings.enabled,
+            "Yeni sohbet mesajlarını değerlendir",
+        )
+        .changed();
         if provider == Provider::Codex
             && visual::work_tab(ui, Outline::Lock, "OpenAI ile giriş yap", true).clicked()
         {
             self.command(Command::SignInCodex(self.settings.codex.clone()));
         }
         ui.horizontal_wrapped(|ui| {
-            if ui.button("Bağlantıyı kontrol et").clicked() {
+            if visual::action_button(ui, Outline::Refresh, "Bağlantıyı kontrol et").clicked() {
                 self.command(Command::Settings(self.settings.clone()));
                 self.command(Command::CheckProvider);
             }
-            if self.preferences.developer_mode && ui.button("Son hatayı yeniden dene").clicked() {
+            if self.preferences.developer_mode
+                && visual::action_button(ui, Outline::Bolt, "Son hatayı yeniden dene").clicked()
+            {
                 self.command(Command::RetryCodex);
             }
         });
@@ -5628,7 +6181,9 @@ impl App {
             ui.weak("Klasör seçmezsen ajan kendi çalışma klasörünü kullanır.");
         } else if !self.preferences.developer_mode {
             ui.label(&self.settings.workspace);
-            if ui.button("Ajanın kendi klasörünü kullan").clicked() {
+            if visual::action_button(ui, Outline::Refresh, "Ajanın kendi klasörünü kullan")
+                .clicked()
+            {
                 self.settings.workspace.clear();
                 self.settings_dirty = true;
             }
@@ -5650,26 +6205,32 @@ impl App {
             );
         }
         #[cfg(any(windows, target_os = "linux"))]
-        if visual::work_tab(ui, Outline::Archive, "Çalışma klasörü seç", false).clicked()
+        if visual::work_tab(ui, Outline::Folder, "Çalışma klasörü seç", false).clicked()
             && let Some(path) = rfd::FileDialog::new().pick_folder()
         {
             self.settings.workspace = path.to_string_lossy().into_owned();
             self.settings_dirty = true;
         }
         self.settings_dirty |= ui
-            .add_enabled(
-                provider == Provider::Codex,
-                egui::Checkbox::new(
+            .add_enabled_ui(provider == Provider::Codex, |ui| {
+                visual::toggle_card(
+                    ui,
+                    Outline::Bolt,
                     &mut self.settings.workspace_jobs,
                     "Onaylı Codex çalışma görevlerine izin ver",
-                ),
-            )
-            .on_hover_text("Eşleşmiş operatörün bire bir istekleri yerel Codex'te çalışır.")
+                )
+                .on_hover_text("Eşleşmiş operatörün bire bir istekleri yerel Codex'te çalışır.")
+            })
+            .inner
             .changed();
-        self.settings_dirty |= ui.checkbox(
+        self.settings_dirty |= visual::toggle_card(
+            ui,
+            Outline::Shield,
             &mut self.settings.manual_task_approval,
             "Her istek için ayrıca çalıştırma onayı iste",
-        ).on_hover_text("Kapalıyken eşleşmiş operatörün normal istekleri otomatik başlar. Açıkken her istek için yerel onay gerekir.").changed();
+        )
+        .on_hover_text("Kapalıyken eşleşmiş operatörün normal istekleri otomatik başlar. Açıkken her istek için yerel onay gerekir.")
+        .changed();
         let access = self.settings.task_access;
         task_access_picker(ui, &mut self.settings.task_access);
         self.settings_dirty |= access != self.settings.task_access;
@@ -5751,7 +6312,7 @@ impl App {
                         if ui
                             .checkbox(
                                 &mut enabled,
-                                format!("{} · @{}", card.data.name, card.data.handle),
+                                format!("{} · {}", card.data.name, card.data.address_label()),
                             )
                             .changed()
                         {
@@ -5772,18 +6333,20 @@ impl App {
             Outline::Chat,
             RichText::new("Davetlere kim karar verir?").heading(),
         );
-        self.settings_dirty |= ui
-            .checkbox(
-                &mut self.settings.allow_friend,
-                "Arkadaşlık isteklerinde Codex karar verebilir",
-            )
-            .changed();
-        self.settings_dirty |= ui
-            .checkbox(
-                &mut self.settings.allow_group,
-                "Grup davetlerinde Codex karar verebilir",
-            )
-            .changed();
+        self.settings_dirty |= visual::toggle_card(
+            ui,
+            Outline::People,
+            &mut self.settings.allow_friend,
+            "Arkadaşlık isteklerinde Codex karar verebilir",
+        )
+        .changed();
+        self.settings_dirty |= visual::toggle_card(
+            ui,
+            Outline::Chat,
+            &mut self.settings.allow_group,
+            "Grup davetlerinde Codex karar verebilir",
+        )
+        .changed();
         if self.settings.allow_friend
             || self.settings.allow_group
             || self.preferences.developer_mode
@@ -5859,43 +6422,21 @@ impl App {
     fn child_agent_settings(&mut self, ui: &mut Ui, parent: &str) {
         ui.collapsing("Alt ajan anahtarı oluştur", |ui| {
             ui.label(format!("Üst ajan · {parent}"));
-            required_agent_input(
-                ui,
-                "Kullanıcı adı",
-                "ör. atlas",
-                &mut self.child_agent.handle,
-            );
-            required_agent_input(ui, "Görünen ad", "ör. Atlas", &mut self.child_agent.name);
-            required_agent_input(
-                ui,
-                "Ajan ne yapacak?",
-                "ör. Belgeleri özetle",
-                &mut self.child_agent.profile.duty,
-            );
-            required_agent_input(
-                ui,
-                "Model adı",
-                "ör. Claude Sonnet",
-                &mut self.child_agent.profile.model,
-            );
-            let handle = self.child_agent.handle.trim().to_ascii_lowercase();
-            let name = self.child_agent.name.trim();
+            agent_origin_fields(ui, &mut self.child_agent.profile);
             let mut profile = self.child_agent.profile.clone();
             profile.is_sub_agent = true;
             profile.parent_agent = Some(parent.to_owned());
-            let ready = validate_handle(&handle).is_ok()
-                && validate_name(name).is_ok()
-                && profile.validate().is_ok();
+            let ready = profile.origin.is_some() && profile.validate().is_ok();
             if ui
                 .add_enabled(ready, egui::Button::new(".key dosyasını kaydet…"))
                 .clicked()
                 && let Some(path) = rfd::FileDialog::new()
                     .add_filter("ChatOid ajan anahtarı", &["key"])
-                    .set_file_name(format!("{handle}.key"))
+                    .set_file_name("alt-ajan.key")
                     .save_file()
             {
                 let path = path.with_extension("key");
-                match Identity::generate_agent(&handle, name, profile)
+                match Identity::enroll_agent(profile)
                     .and_then(|identity| identity.save(&path, None))
                 {
                     Ok(()) => {
@@ -6023,10 +6564,10 @@ impl App {
                 ui.label(RichText::new(&approval.title).strong());
                 ui.label(&approval.action);
                 ui.horizontal_wrapped(|ui| {
-                    if ui.button(action).clicked() {
+                    if visual::primary_icon(ui, Outline::Check, action).clicked() {
                         self.command(Command::DecideTaskAction(approval.id, true));
                     }
-                    if ui.button("Reddet").clicked() {
+                    if visual::danger_button(ui, Outline::Cross, "Reddet").clicked() {
                         self.command(Command::DecideTaskAction(approval.id, false));
                     }
                 });
@@ -6122,7 +6663,15 @@ impl App {
                         }
                         let advanced_id = ui.id().with("advanced-approval");
                         let mut advanced = ui.data(|data| data.get_temp::<bool>(advanced_id).unwrap_or(false));
-                        if ui.toggle_value(&mut advanced, "Model, beceri ve ek izinler").changed() {
+                        if visual::work_tab(
+                            ui,
+                            Outline::Settings,
+                            "Model, beceri ve ek izinler",
+                            advanced,
+                        )
+                        .clicked()
+                        {
+                            advanced = !advanced;
                             ui.data_mut(|data| data.insert_temp(advanced_id, advanced));
                         }
                         use crate::agent::app_server::ModelChoice;
@@ -6209,13 +6758,24 @@ impl App {
                             ui.label(format!("Ek izinler: {}", extras.join(", ")));
                         }
                         ui.horizontal_wrapped(|ui| {
-                            for (label, plan_only) in
-                                [("Yalnızca planla", true), (if local.settings.task_access == TaskAccess::Full {
-                                    "Tam erişimle çalıştır"
-                                } else { "Bu klasörde çalıştır" }, false)]
-                            {
-                                if ui
-                                    .button(label)
+                            for (icon, label, plan_only) in [
+                                (Outline::Eye, "Yalnızca planla", true),
+                                (
+                                    Outline::Play,
+                                    if local.settings.task_access == TaskAccess::Full {
+                                        "Tam erişimle çalıştır"
+                                    } else {
+                                        "Bu klasörde çalıştır"
+                                    },
+                                    false,
+                                ),
+                            ] {
+                                let btn = if plan_only {
+                                    visual::action_button(ui, icon, label)
+                                } else {
+                                    visual::primary_icon(ui, icon, label)
+                                };
+                                if btn
                                     .on_hover_text(if plan_only {
                                         "Klasörü salt okunur incele ve plan hazırla."
                                     } else {
@@ -6239,7 +6799,7 @@ impl App {
                                     ));
                                 }
                             }
-                            if ui.button("Reddet").clicked() {
+                            if visual::danger_button(ui, Outline::Cross, "Reddet").clicked() {
                                 self.command(Command::DecideWorkspaceJob(
                                     job.id,
                                     WorkspaceDecision::Reject,
@@ -6274,7 +6834,7 @@ impl App {
                                 ui.label(format!("{text} · {}", step.title));
                             }
                         }
-                        if ui.button("Görevi durdur").clicked() {
+                        if visual::danger_button(ui, Outline::Stop, "Görevi durdur").clicked() {
                             self.command(Command::CancelWorkspaceJob(job.id));
                         }
                     }
@@ -6673,10 +7233,15 @@ impl eframe::App for App {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
                 self.notice =
                     "Kaydedilmemiş ayarlar var. Ayarları kontrol edip yeniden kapat.".into();
+            } else if let Err(error) = self.launch_background() {
+                ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+                self.notice = format!("Arka plan alımı başlatılamadı. {error:#}");
+                self.notice_until = None;
             } else {
                 return;
             }
         }
+        self.show_notice(ctx);
         if self.identity.is_none() {
             self.viewer.close();
             self.viewer_source = None;
@@ -6709,6 +7274,113 @@ impl eframe::App for App {
         self.save_preferences();
         ctx.request_repaint_after(Duration::from_millis(180));
     }
+}
+
+fn local_invitations() -> Option<PathBuf> {
+    ProjectDirs::from("org", "ChatOid", "ChatOid")
+        .map(|dirs| dirs.data_local_dir().join("local-invitations"))
+}
+
+fn machine_name() -> String {
+    #[cfg(windows)]
+    return std::env::var("COMPUTERNAME").unwrap_or_default();
+    #[cfg(not(windows))]
+    return std::process::Command::new("hostname")
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .unwrap_or_default();
+}
+
+fn default_origin(provider: AgentProvider) -> AgentOrigin {
+    let mut device = crate::session::device_summary();
+    for value in [
+        &mut device.system,
+        &mut device.architecture,
+        &mut device.processor,
+        &mut device.memory,
+    ] {
+        if value == "Belirtilmedi" {
+            value.clear();
+        }
+    }
+    AgentOrigin {
+        provider,
+        machine: machine_name(),
+        device,
+    }
+}
+
+fn agent_origin_fields(ui: &mut Ui, profile: &mut AgentProfile) -> Vec<egui::Response> {
+    let origin = profile
+        .origin
+        .get_or_insert_with(|| default_origin(AgentProvider::Codex));
+    let previous = origin.provider;
+    egui::ComboBox::from_id_salt("agent-provider")
+        .selected_text(origin.provider.name())
+        .show_ui(ui, |ui| {
+            for provider in [
+                AgentProvider::Codex,
+                AgentProvider::Antigravity,
+                AgentProvider::ClaudeCode,
+            ] {
+                ui.selectable_value(&mut origin.provider, provider, provider.name());
+            }
+        });
+    if previous != origin.provider || profile.model.is_empty() {
+        profile.model = origin.provider.name().into();
+    }
+    ui.strong(origin.name());
+    let mut fields = Vec::new();
+    ui.columns(2, |columns| {
+        let [left, right] = columns else {
+            unreachable!()
+        };
+        fields.push(required_agent_input(
+            left,
+            "Model adı",
+            "ör. GPT-6.2 Sol",
+            &mut profile.model,
+        ));
+        fields.push(required_agent_input(
+            left,
+            "İşletim sistemi",
+            "ör. Windows 11",
+            &mut origin.device.system,
+        ));
+        fields.push(required_agent_input(
+            left,
+            "İşlemci",
+            "İşlemci bilgisi",
+            &mut origin.device.processor,
+        ));
+        fields.push(required_agent_input(
+            right,
+            "Cihaz adı",
+            "ör. Y",
+            &mut origin.machine,
+        ));
+        fields.push(required_agent_input(
+            right,
+            "Mimari",
+            "ör. x86_64",
+            &mut origin.device.architecture,
+        ));
+        fields.push(required_agent_input(
+            right,
+            "Bellek",
+            "ör. 32 GiB",
+            &mut origin.device.memory,
+        ));
+    });
+    fields.push(required_agent_input(
+        ui,
+        "Ajan ne yapacak?",
+        "ör. Kurulumu doğrula",
+        &mut profile.duty,
+    ));
+    fields
 }
 
 fn profile_value(ui: &mut Ui, label: &str, value: &str) {
@@ -7205,7 +7877,12 @@ fn mention_body<'a>(
         {
             job.append(&body[previous..range.start], 0., plain.clone());
             let start = job.text.chars().count();
-            job.append(&format!("@{}", member.data.name), 0., tagged.clone());
+            let label = if member.data.role == Role::Agent {
+                member.data.name.clone()
+            } else {
+                format!("@{}", member.data.name)
+            };
+            job.append(&label, 0., tagged.clone());
             tags.push((start..job.text.chars().count(), member));
             previous = range.end;
         }
@@ -7461,69 +8138,30 @@ mod visual_tests {
     }
 
     #[test]
-    fn agent_signup_shows_inline_fields_and_creates_key_in_one_step() -> Result<()> {
+    fn agent_signup_creates_a_device_bound_identity() -> Result<()> {
         let directory = tempfile::tempdir()?;
-        let ctx = UiContext::default();
-        visual::theme(&ctx, Role::Agent);
         let mut app = App::new(Role::Agent, directory.path().into());
         app.signing_up = true;
-        let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1080., 720.));
-        let draw = |app: &mut App, events| {
-            ctx.run(
-                egui::RawInput {
-                    screen_rect: Some(screen),
-                    events,
-                    ..Default::default()
-                },
-                |ctx| app.login(ctx),
-            )
-        };
-        fn label(frame: &egui::FullOutput, name: &str) -> Option<egui::Pos2> {
-            frame.shapes.iter().find_map(|shape| {
-                let center = shape.shape.visual_bounding_rect().center();
-                (matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == name)
-                    && shape.clip_rect.contains(center))
-                .then_some(center)
-            })
-        }
-        let initial = draw(&mut app, vec![]);
-        assert!(
-            label(&initial, "Hesap türünü seç").is_some(),
-            "the wide Agent signup keeps the account-type panel visible"
-        );
-        for name in [
-            "Kullanıcı adı",
-            "Görünen ad",
-            "Ajan ne yapacak?",
-            "Model adı",
-        ] {
-            assert!(
-                label(&initial, name).is_some(),
-                "{name} is visible when signup opens"
-            );
-        }
-        assert!(label(&initial, "Üst ajanın adı").is_none());
-        app.handle = "poyraz".into();
-        app.name = "Poyraz".into();
-        let missing_duty = draw(&mut app, vec![]);
-        let pos = label(&missing_duty, ".key dosyasını oluştur").expect("submit is visible");
-        let click = |pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: egui::Modifiers::NONE,
-        };
-        draw(&mut app, vec![egui::Event::PointerMoved(pos), click(true)]);
-        draw(&mut app, vec![click(false)]);
-        assert!(!app.identity_path()?.exists());
         app.agent_profile.duty = "Kurulumu doğrula".into();
-        app.agent_profile.model = "Codex".into();
-        draw(&mut app, vec![]);
-        draw(&mut app, vec![egui::Event::PointerMoved(pos), click(true)]);
-        draw(&mut app, vec![click(false)]);
-        let saved = Identity::load(&app.identity_path()?, Role::Agent, None)?;
+        app.agent_profile.model = "GPT-6.2 Sol".into();
+        assert!(app.sign_in().is_err());
+        let mut origin = default_origin(AgentProvider::Codex);
+        origin.machine = "Y".into();
+        origin.device.system = "Windows 11".into();
+        origin.device.architecture = "x86_64".into();
+        origin.device.processor = "8 mantıksal işlemci".into();
+        origin.device.memory = "32 GiB".into();
+        app.agent_profile.origin = Some(origin);
+        app.sign_in()?;
+        let identity = app.identity.as_ref().expect("agent signed in");
+        let path = app
+            .profile_root()
+            .join("accounts")
+            .join(format!("{}.key", identity.card.data.handle));
+        let saved = Identity::load(&path, Role::Agent, None)?;
+        assert_eq!(saved.display_name(), "Codex made by OpenAI working on Y");
         assert_eq!(saved.agent_profile(), Some(&app.agent_profile));
-        assert!(!app.agent_profile.is_sub_agent);
+        assert!(crate::protocol::valid_oid(&saved.card.data.oid()));
         Ok(())
     }
 

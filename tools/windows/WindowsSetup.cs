@@ -17,9 +17,10 @@ static partial class Setup
     const string RegistryPath = @"Software\Microsoft\Windows\CurrentVersion\Uninstall\ChatOid";
     const string Human = "chatoid.exe";
     const string Agent = "chatoid-agent.exe";
+    const string DirectoryBinary = "chatoid-directory.exe";
     const string Uninstaller = "ChatOid-Uninstall.exe";
     const string Guide = "Windows-Baslangic.txt";
-    static readonly string[] Files = { Human, Agent, Uninstaller, Guide, "LICENSE" };
+    static readonly string[] Files = { Human, Agent, DirectoryBinary, Uninstaller, Guide, "LICENSE" };
 
     static string DefaultDirectory(bool machine)
     {
@@ -87,12 +88,12 @@ static partial class Setup
 
     static void EnsureClosed()
     {
-        foreach (var name in new[] { "chatoid", "chatoid-agent" })
+        foreach (var name in new[] { "chatoid", "chatoid-agent", "chatoid-directory" })
         {
             var processes = Process.GetProcessesByName(name);
             bool running = processes.Length > 0;
             foreach (var process in processes) process.Dispose();
-            if (running) throw new InvalidOperationException("Devam etmek için ChatOid ve ChatOid Ajan’ı kapat.");
+            if (running) throw new InvalidOperationException("Devam etmek için ChatOid, ChatOid Ajan ve OID dizinini kapat.");
         }
     }
 
@@ -226,6 +227,7 @@ static partial class Setup
                 var binaries = new List<string>();
                 if (human) binaries.Add(Human);
                 if (agent) binaries.Add(Agent);
+                binaries.Add(DirectoryBinary);
                 binaries.Add("LICENSE");
                 long expanded = 0;
                 foreach (var name in binaries)

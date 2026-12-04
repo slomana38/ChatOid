@@ -101,13 +101,30 @@ impl Viewer {
                         open = false;
                     }
                     if self.decoded.is_some() {
-                        if ui.button("+").on_hover_text("Yakınlaştır").clicked() {
+                        if super::visual::composer_button(
+                            ui,
+                            super::visual::Outline::Plus,
+                            "Yakınlaştır",
+                            false,
+                        )
+                        .clicked()
+                        {
                             self.zoom = (self.zoom * 1.2).min(8.0);
                         }
-                        if ui.button("−").on_hover_text("Uzaklaştır").clicked() {
+                        if ui
+                            .button(RichText::new("−").strong())
+                            .on_hover_text("Uzaklaştır")
+                            .clicked()
+                        {
                             self.zoom = (self.zoom / 1.2).max(0.1);
                         }
-                        if ui.button("Sığdır").clicked() {
+                        if super::visual::action_button(
+                            ui,
+                            super::visual::Outline::Refresh,
+                            "Sığdır",
+                        )
+                        .clicked()
+                        {
                             self.zoom = 1.0;
                         }
                     }
