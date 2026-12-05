@@ -307,7 +307,32 @@ struct App {
     mcp_form: McpForm,
     notice: String,
     notice_until: Option<std::time::Instant>,
+    notice_started: Option<std::time::Instant>,
     shown_notice: String,
+    notice_drag_x: f32,
+}
+
+fn notice_duration(message: &str) -> Duration {
+    let millis = 1_500_u64
+        .saturating_add(message.chars().count() as u64 * 45)
+        .clamp(2_000, 9_000);
+    Duration::from_millis(millis)
+}
+
+fn notice_remaining_fraction(remaining: Duration, duration: Duration) -> f32 {
+    (remaining.as_secs_f32() / duration.as_secs_f32()).clamp(0., 1.)
+}
+
+fn notice_progress_rect(track: egui::Rect, remaining: f32) -> egui::Rect {
+    let width = track.width() * remaining.clamp(0., 1.);
+    egui::Rect::from_min_max(
+        egui::pos2(track.right() - width, track.top()),
+        track.right_bottom(),
+    )
+}
+
+fn notification_swiped(delta_x: f32) -> bool {
+    delta_x.abs() >= 72.
 }
 
 impl App {
@@ -411,7 +436,9 @@ impl App {
             mcp_form: McpForm::default(),
             notice: String::new(),
             notice_until: None,
+            notice_started: None,
             shown_notice: String::new(),
+            notice_drag_x: 0.,
         }
     }
 
@@ -1345,34 +1372,155 @@ impl App {
             if self.shown_notice != self.notice {
                 self.shown_notice.clone_from(&self.notice);
                 self.notice_until = None;
+                self.notice_started = Some(now);
+                self.notice_drag_x = 0.;
             }
-            let until = *self
-                .notice_until
-                .get_or_insert(now + Duration::from_secs(3));
+            let duration = notice_duration(&self.notice);
+            let until = *self.notice_until.get_or_insert(now + duration);
             if now >= until {
                 self.notice.clear();
                 self.shown_notice.clear();
                 self.notice_until = None;
                 return;
             }
-            ctx.request_repaint_after(until - now);
+            ctx.request_repaint_after(Duration::from_millis(25));
+            let remaining = notice_remaining_fraction(until - now, duration);
             let colors = visual::palette(self.role);
-            egui::TopBottomPanel::top("status")
-                .frame(Frame::new().fill(colors.raised).inner_margin(5))
+            let screen_rect = ctx.content_rect();
+            let card_width = (screen_rect.width() - 24.).min(720.).max(80.);
+            let close_width = 40.;
+            let has_auth_font = ctx
+                .data(|data| data.get_temp::<bool>(egui::Id::new("chatoid-auth-font")))
+                .unwrap_or(false);
+            let family = if has_auth_font {
+                egui::FontFamily::Name("auth-semibold".into())
+            } else {
+                egui::FontFamily::Proportional
+            };
+            let font = egui::FontId::new(16., family);
+            let galley = ctx.fonts_mut(|fonts| {
+                fonts.layout(
+                    self.notice.clone(),
+                    font.clone(),
+                    visual::INK,
+                    (card_width - 40. - close_width).max(40.),
+                )
+            });
+            let pill_size = egui::vec2(card_width, (galley.size().y + 20.).max(44.));
+            let progress_height = 2.;
+            let area_size = pill_size;
+            let elapsed = self
+                .notice_started
+                .map_or(1., |started| {
+                    now.duration_since(started).as_secs_f32() / 0.22
+                })
+                .clamp(0., 1.);
+            let entrance = 1. - (1. - elapsed).powi(3);
+            if entrance < 1. {
+                ctx.request_repaint_after(Duration::from_millis(16));
+            }
+            let top = screen_rect.top() + 12. - (1. - entrance) * (area_size.y + 12.);
+            let card_fill = egui::Color32::from_rgba_unmultiplied(
+                colors.raised.r(),
+                colors.raised.g(),
+                colors.raised.b(),
+                214,
+            );
+            let card_border = egui::Color32::from_rgba_unmultiplied(190, 202, 210, 105);
+            egui::Area::new(egui::Id::new("status_notice"))
+                .order(egui::Order::Foreground)
+                .default_size(area_size)
+                .fixed_pos(egui::pos2(screen_rect.center().x, top))
+                .pivot(egui::Align2::CENTER_TOP)
+                .constrain(false)
                 .show(ctx, |ui| {
-                    ui.horizontal(|ui| {
-                        if ui
-                            .small_button("×")
-                            .on_hover_text("Bildirimi kapat")
-                            .clicked()
-                        {
+                    let (area_rect, _) = ui.allocate_exact_size(area_size, egui::Sense::hover());
+                    let hit_rect = egui::Rect::from_min_size(area_rect.min, pill_size);
+                    let response = ui.interact(
+                        hit_rect,
+                        ui.id().with("notice_drag"),
+                        egui::Sense::click_and_drag(),
+                    );
+                    if response.dragged() {
+                        self.notice_drag_x =
+                            response.total_drag_delta().map_or(0., |delta| delta.x);
+                    }
+                    let mut drag_x = self.notice_drag_x;
+                    if response.drag_stopped() {
+                        let should_dismiss = notification_swiped(drag_x);
+                        self.notice_drag_x = 0.;
+                        if should_dismiss {
                             self.notice.clear();
+                            self.notice_until = None;
+                            return;
                         }
-                        ui.label(&self.notice);
-                    });
+                        drag_x = 0.;
+                    }
+
+                    let draw_rect = hit_rect.translate(egui::vec2(drag_x, 0.));
+                    let radius = egui::CornerRadius::same((pill_size.y / 2.).round() as u8);
+                    let painter = ui.painter();
+                    painter.rect_filled(draw_rect, radius, card_fill);
+                    painter.rect_stroke(
+                        draw_rect,
+                        radius,
+                        egui::Stroke::new(1_f32, card_border),
+                        egui::StrokeKind::Inside,
+                    );
+                    painter.galley(
+                        egui::pos2(
+                            draw_rect.left() + 20.,
+                            draw_rect.center().y - galley.size().y / 2.,
+                        ),
+                        galley,
+                        visual::INK,
+                    );
+
+                    let radius = pill_size.y / 2.;
+                    let progress_offset = progress_height / 2. + 4.;
+                    let distance_from_center = (radius - progress_offset).max(0.);
+                    let curved_edge_inset = radius
+                        - (radius * radius - distance_from_center * distance_from_center)
+                            .max(0.)
+                            .sqrt();
+                    let inset = (curved_edge_inset + 1.).max(12.);
+                    let track_rect = egui::Rect::from_min_size(
+                        egui::pos2(
+                            draw_rect.left() + inset,
+                            draw_rect.bottom() - progress_offset - progress_height / 2.,
+                        ),
+                        egui::vec2((pill_size.x - inset * 2.).max(0.), progress_height),
+                    );
+                    painter.rect_filled(track_rect, 1., egui::Color32::from_white_alpha(60));
+                    let progress_rect = notice_progress_rect(track_rect, remaining);
+                    painter.rect_filled(progress_rect, 1., egui::Color32::from_white_alpha(245));
+
+                    let close_rect = egui::Rect::from_min_size(
+                        egui::pos2(hit_rect.right() - close_width, hit_rect.top()),
+                        egui::vec2(close_width, hit_rect.height()),
+                    );
+                    let close = ui
+                        .interact(
+                            close_rect,
+                            ui.id().with("notice_close"),
+                            egui::Sense::click(),
+                        )
+                        .on_hover_text("Bildirimi kapat");
+                    painter.text(
+                        egui::pos2(draw_rect.right() - close_width / 2., draw_rect.center().y),
+                        egui::Align2::CENTER_CENTER,
+                        "×",
+                        egui::FontId::proportional(20.),
+                        visual::INK,
+                    );
+                    if close.clicked() {
+                        self.notice.clear();
+                        self.notice_until = None;
+                    }
                 });
         } else {
             self.notice_until = None;
+            self.notice_started = None;
             self.shown_notice.clear();
         }
     }
@@ -7937,6 +8085,139 @@ fn delivery_status(message: &Message, receipts: &[Receipt]) -> DeliveryStatus {
 #[cfg(test)]
 mod visual_tests {
     use super::*;
+
+    #[test]
+    fn notice_duration_scales_and_is_bounded() {
+        assert_eq!(notice_duration("ok"), Duration::from_secs(2));
+        assert!(notice_duration(&"uzun ".repeat(20)) > notice_duration("ok"));
+        assert_eq!(
+            notice_duration(&"uzun ".repeat(100)),
+            Duration::from_secs(9)
+        );
+    }
+
+    #[test]
+    fn notice_progress_fills_at_start_and_narrows_to_expiry() {
+        let duration = Duration::from_secs(8);
+        assert_eq!(notice_remaining_fraction(duration, duration), 1.);
+        assert_eq!(
+            notice_remaining_fraction(Duration::from_secs(4), duration),
+            0.5
+        );
+        assert_eq!(notice_remaining_fraction(Duration::ZERO, duration), 0.);
+    }
+
+    #[test]
+    fn notice_progress_strip_consumes_from_left_and_keeps_right_edge_fixed() {
+        let track = egui::Rect::from_min_max(egui::pos2(20., 40.), egui::pos2(220., 42.));
+        let full = notice_progress_rect(track, 1.);
+        let half = notice_progress_rect(track, 0.5);
+        let empty = notice_progress_rect(track, 0.);
+        assert_eq!(full, track);
+        assert_eq!(half.right(), track.right());
+        assert_eq!(half.left(), track.center().x);
+        assert_eq!(empty.left(), track.right());
+        assert_eq!(empty.right(), track.right());
+    }
+
+    #[test]
+    fn notification_swipe_tracks_egui_pointer_through_release_in_both_directions() {
+        fn result_after_swipe(delta_x: f32) -> (bool, f32) {
+            fn frame(
+                ctx: &UiContext,
+                app: &mut App,
+                screen_rect: egui::Rect,
+                events: Vec<egui::Event>,
+            ) {
+                let _ = ctx.run(
+                    egui::RawInput {
+                        screen_rect: Some(screen_rect),
+                        events,
+                        ..Default::default()
+                    },
+                    |ctx| app.show_notice(ctx),
+                );
+            }
+
+            let ctx = egui::Context::default();
+            let mut app = App::new(Role::Human, PathBuf::new());
+            app.notice = "Swipe test".into();
+            let start = egui::pos2(200., 20.);
+            let end = egui::pos2(start.x + delta_x, start.y);
+            let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(400., 300.));
+            frame(&ctx, &mut app, screen_rect, Vec::new());
+            app.notice_started = Some(std::time::Instant::now() - Duration::from_secs(1));
+            frame(&ctx, &mut app, screen_rect, Vec::new());
+            frame(
+                &ctx,
+                &mut app,
+                screen_rect,
+                vec![
+                    egui::Event::PointerMoved(start),
+                    egui::Event::PointerButton {
+                        pos: start,
+                        button: egui::PointerButton::Primary,
+                        pressed: true,
+                        modifiers: egui::Modifiers::default(),
+                    },
+                ],
+            );
+            frame(
+                &ctx,
+                &mut app,
+                screen_rect,
+                vec![egui::Event::PointerMoved(end)],
+            );
+            frame(
+                &ctx,
+                &mut app,
+                screen_rect,
+                vec![egui::Event::PointerButton {
+                    pos: end,
+                    button: egui::PointerButton::Primary,
+                    pressed: false,
+                    modifiers: egui::Modifiers::default(),
+                }],
+            );
+            (app.notice.is_empty(), app.notice_drag_x)
+        }
+
+        assert!(result_after_swipe(-90.).0);
+        assert!(result_after_swipe(90.).0);
+        let (dismissed, drag_x) = result_after_swipe(30.);
+        assert!(!dismissed);
+        assert_eq!(drag_x, 0.);
+    }
+
+    #[test]
+    fn notification_overlay_does_not_change_central_layout() {
+        fn central_rect(with_notice: bool) -> egui::Rect {
+            let ctx = UiContext::default();
+            let mut app = App::new(Role::Human, PathBuf::new());
+            if with_notice {
+                app.notice = "Overlay layout check".into();
+            }
+            let screen_rect = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(800., 600.));
+            let mut central = None;
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(screen_rect),
+                    ..Default::default()
+                },
+                |ctx| {
+                    if with_notice {
+                        app.show_notice(ctx);
+                    }
+                    egui::CentralPanel::default().show(ctx, |ui| {
+                        central = Some(ui.max_rect());
+                    });
+                },
+            );
+            central.expect("central panel should be laid out")
+        }
+
+        assert_eq!(central_rect(false), central_rect(true));
+    }
 
     #[test]
     fn slash_autocomplete_limits_choices_to_supported_command_prefixes() {
